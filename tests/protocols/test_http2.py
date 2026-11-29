@@ -1001,6 +1001,18 @@ async def test_keep_alive_closes_peer_that_stops_granting_credit():
     assert protocol.transport.is_closing()
 
 
+async def test_keep_alive_closes_peer_that_stops_granting_credit_during_shutdown():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+
+    protocol.shutdown()
+    grant_window(protocol, stream.stream_id, increment=1_000)
+    assert protocol.conn.has_pending_send()
+    assert not protocol.transport.is_closing()
+
+    protocol.loop.run_later(with_delay=5)
+    assert protocol.transport.is_closing()
+
+
 async def test_shutdown_closes_after_app_error_drops_response_waiting_for_window():
     async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
         await Response(b"x" * 100_000)(scope, receive, send)

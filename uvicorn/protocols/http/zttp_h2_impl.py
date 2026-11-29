@@ -299,15 +299,15 @@ class ZttpH2Protocol(asyncio.Protocol):
     def handle_idle(self) -> None:
         """Close a drained connection that is shutting down, or arm the keep-alive timer.
 
-        Keep-alive also runs while response bytes wait for flow-control credit, so a
-        peer that stops granting credit is closed once it has been silent that long.
+        Keep-alive also runs while response bytes wait for flow-control credit, during
+        shutdown too, so a peer that stops granting credit is closed once it has been
+        silent that long.
         """
         # An eager task or a reset may get here mid-batch; a later frame may open a stream or queue a reply.
         if self.handling_events or self.cycles or self.transport.is_closing():
             return
-        if self.shutdown_requested:
-            if not self.conn.has_pending_send():
-                self._close_connection()
+        if self.shutdown_requested and not self.conn.has_pending_send():
+            self._close_connection()
         elif self.timeout_keep_alive_task is None:
             self.timeout_keep_alive_task = self.loop.call_later(
                 self.timeout_keep_alive, self.timeout_keep_alive_handler
