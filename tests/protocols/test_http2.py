@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
@@ -12,7 +13,7 @@ import pytest
 
 from tests.response import Response
 from tests.utils import run_server
-from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, Scope
+from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, HTTPScope, Scope
 from uvicorn.config import Config
 from uvicorn.lifespan.off import LifespanOff
 from uvicorn.lifespan.on import LifespanOn
@@ -112,8 +113,11 @@ class MockTimerHandle:
 
 
 class MockTask:
-    def add_done_callback(self, callback: Callable[[], None]):
-        pass
+    def __init__(self) -> None:
+        self.callbacks: list[Callable[[MockTask], None]] = []
+
+    def add_done_callback(self, callback: Callable[[MockTask], None]) -> None:
+        self.callbacks.append(callback)
 
 
 class MockLoop:
@@ -122,8 +126,9 @@ class MockLoop:
         self._later: list[MockTimerHandle] = []
 
     def create_task(self, coroutine: Any, **kwargs: Any) -> Any:
-        self._tasks.insert(0, coroutine)
-        return MockTask()
+        task = MockTask()
+        self._tasks.insert(0, (coroutine, task))
+        return task
 
     def call_later(self, delay: float, callback: Callable[[], None], *args: Any) -> MockTimerHandle:
         handle = MockTimerHandle(self._later, delay, callback, args)
@@ -131,7 +136,12 @@ class MockLoop:
         return handle
 
     async def run_one(self):
-        return await self._tasks.pop()
+        coroutine, task = self._tasks.pop()
+        try:
+            return await coroutine
+        finally:
+            for callback in task.callbacks:
+                callback(task)
 
     def run_later(self, with_delay: float) -> None:
         later: list[MockTimerHandle] = []
@@ -149,6 +159,7 @@ class MockProtocol(asyncio.Protocol):
     conn: Any
     flow: Any
     cycles: dict[int, Any]
+    server_state: ServerState
     timeout_keep_alive_task: Any
 
     def shutdown(self) -> None: ...
@@ -159,9 +170,10 @@ class MockProtocol(asyncio.Protocol):
 def get_connected_protocol(
     app: Callable[..., Any],
     lifespan: LifespanOff | LifespanOn | None = None,
+    loop: asyncio.AbstractEventLoop | MockLoop | None = None,
     **kwargs: Any,
 ) -> MockProtocol:
-    loop = MockLoop()
+    loop = loop or MockLoop()
     transport = MockTransport(sslcontext=True)
     config = Config(app=app, http="zttp", http2=True, **kwargs)
     lifespan = lifespan or LifespanOff(config)
@@ -1049,6 +1061,54 @@ async def test_reset_followed_by_request_in_one_read_does_not_arm_keep_alive():
     release.set()
     await protocol.loop.run_one()
     await protocol.loop.run_one()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="asyncio.eager_task_factory was added in Python 3.12")
+async def test_app_finishing_eagerly_mid_read_does_not_arm_keep_alive():  # pragma: py-lt-312
+    release = asyncio.Event()
+
+    async def app(scope: HTTPScope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        if scope["path"] == "/slow":
+            await release.wait()
+        await Response("done")(scope, receive, send)
+
+    loop = asyncio.get_running_loop()
+    task_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    protocol = get_connected_protocol(app, loop=loop, timeout_keep_alive=5)
+    try:
+        client = H2Client()
+        client.request(b"GET", b"/")
+        client.request(b"GET", b"/slow")
+        protocol.data_received(client.data_to_send())
+
+        assert len(protocol.cycles) == 1
+        assert protocol.timeout_keep_alive_task is None
+    finally:
+        loop.set_task_factory(task_factory)
+        release.set()
+        while protocol.cycles:
+            await asyncio.sleep(0)
+        protocol.connection_lost(None)
+
+
+async def test_request_is_counted_when_its_app_returns():
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await release.wait()
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+    stream = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    stream.reset()
+    protocol.data_received(client.data_to_send())
+    assert protocol.server_state.total_requests == 0
+
+    release.set()
+    await protocol.loop.run_one()
+    assert protocol.server_state.total_requests == 1
 
 
 async def test_app_returning_value_resets_stream():

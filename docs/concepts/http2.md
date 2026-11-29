@@ -261,6 +261,29 @@ if __name__ == "__main__":
 Your client must send `TE: trailers` to receive them. Set `more_trailers=True`
 to send more than one trailer message; Uvicorn combines their headers and completes the response on the last message.
 
+## Flow Control and Shutdown
+
+```bash
+uvicorn main:app --http zttp --http2 --timeout-keep-alive 5 --timeout-graceful-shutdown 30
+```
+
+HTTP/2 lets the client limit how much response data it accepts. When your app finishes a response
+faster than the client accepts it, Uvicorn keeps the rest queued and sends it as the client grants more
+credit with `WINDOW_UPDATE` frames.
+
+The connection stays open until the queued bytes are sent:
+
+- **Graceful shutdown** refuses new streams with `503` and closes the connection once the last response
+  is fully sent.
+- **A client `GOAWAY`** is handled the same way.
+- **`--timeout-keep-alive`** still applies. Once no request is in flight, it restarts on every frame the
+  client sends, so it closes a client that stops granting credit after it has been silent that long, and the
+  rest of its response is dropped.
+
+!!! tip "Bound graceful shutdown with `--timeout-graceful-shutdown`"
+    A client that keeps granting credit slowly can hold a connection open for as long as its response takes.
+    Without `--timeout-graceful-shutdown`, shutdown waits for it.
+
 ## Current Limitations
 
 The implementation is young, and some protocol features are not complete yet:

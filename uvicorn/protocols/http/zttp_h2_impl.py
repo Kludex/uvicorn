@@ -139,9 +139,7 @@ class ZttpH2Protocol(asyncio.Protocol):
             self.handling_events = False
 
         self.flush()
-        # Frames without a stream-level event (SETTINGS, PING, WINDOW_UPDATE)
-        # cancelled the keep-alive timer above, and WINDOW_UPDATE may have
-        # drained the last pending bytes.
+        # WINDOW_UPDATE may have drained the queue.
         self.handle_idle()
 
     def flush(self) -> None:
@@ -253,13 +251,13 @@ class ZttpH2Protocol(asyncio.Protocol):
         else:
             task = self.loop.create_task(cycle.run_asgi(app))
         task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(self.on_app_done)
         self.tasks.add(task)
 
     def handle_rst_stream(self, event: zttp.RstStream) -> None:
         cycle = self.cycles.pop(event.stream_id, None)
         if cycle is None:
             return
-        self.server_state.total_requests += 1
         if not cycle.response_complete:
             cycle.disconnected = True
             cycle.message_event.set()
@@ -279,11 +277,13 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.flow.resume_reading()
 
     def on_response_complete(self, stream_id: int) -> None:
-        if self.cycles.pop(stream_id, None) is None:
-            self.handle_idle()
-            return
+        if self.cycles.pop(stream_id, None) is not None:
+            self.on_stream_closed()
+
+    def on_app_done(self, task: asyncio.Task[None]) -> None:
         self.server_state.total_requests += 1
-        self.on_stream_closed()
+        # Resetting a stream after its response completed drops zttp's queued bytes.
+        self.handle_idle()
 
     def on_stream_closed(self) -> None:
         if self.transport.is_closing():
@@ -303,7 +303,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         shutdown too, so a peer that stops granting credit is closed once it has been
         silent that long.
         """
-        # An eager task or a reset may get here mid-batch; a later frame may open a stream or queue a reply.
+        # With an eager task factory an app can finish mid-batch, before a later frame opens a stream or queues a reply.
         if self.handling_events or self.cycles or self.transport.is_closing():
             return
         if self.shutdown_requested and not self.conn.has_pending_send():
@@ -421,8 +421,8 @@ class RequestResponseCycle:
                 self.logger.error(msg)
                 self.abort_stream()
         finally:
-            # Notify again even after a completed response: a reset drops zttp's queued bytes.
             self.on_response(self.stream.stream_id)
+            self.on_response = lambda stream_id: None
 
     def abort_stream(self) -> None:
         """Reset only this stream so sibling streams on the connection survive."""
@@ -557,6 +557,7 @@ class RequestResponseCycle:
             self.message_event.set()
             self.transport.write(self.conn.data_to_send())
             self.on_response(self.stream.stream_id)
+            self.on_response = lambda stream_id: None
 
     async def receive(self) -> ASGIReceiveEvent:
         if not self.disconnected and not self.response_complete:
