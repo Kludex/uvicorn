@@ -200,6 +200,7 @@ exclude_lines = [
 [tool.coverage.coverage_conditional_plugin.rules]
 no-zttp-h2 = "not is_installed('zttp') or package_version('zttp') < (0, 0, 13)"
 py-win32 = "sys_platform == 'win32'"
+py-lt-312 = "sys_version_info < (3, 12)"
 py-not-win32 = "sys_platform != 'win32'"
 py-linux = "sys_platform == 'linux'"
 py-not-linux = "sys_platform != 'linux'"
