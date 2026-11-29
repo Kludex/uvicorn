@@ -242,7 +242,6 @@ class ZttpH2Protocol(asyncio.Protocol):
             message_event=asyncio.Event(),
             on_response=self.on_response_complete,
             resume_reading=self.resume_reading_if_idle,
-            on_reset=self.handle_idle,
         )
         self.cycles[event.stream_id] = cycle
         if event.end_stream:
@@ -260,6 +259,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         cycle = self.cycles.pop(event.stream_id, None)
         if cycle is None:
             return
+        self.server_state.total_requests += 1
         if not cycle.response_complete:
             cycle.disconnected = True
             cycle.message_event.set()
@@ -279,8 +279,10 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.flow.resume_reading()
 
     def on_response_complete(self, stream_id: int) -> None:
+        if self.cycles.pop(stream_id, None) is None:
+            self.handle_idle()
+            return
         self.server_state.total_requests += 1
-        self.cycles.pop(stream_id, None)
         self.on_stream_closed()
 
     def on_stream_closed(self) -> None:
@@ -294,18 +296,18 @@ class ZttpH2Protocol(asyncio.Protocol):
         self._unset_keepalive_if_required()
         self.handle_idle()
 
-    @property
-    def idle(self) -> bool:
-        """No stream is in flight and zttp holds no response bytes waiting for flow-control credit."""
-        return not self.cycles and not self.conn.has_pending_send()
-
     def handle_idle(self) -> None:
-        """Close an idle connection that is shutting down, or arm the keep-alive timer."""
-        # A later frame in the batch may open a stream or queue a reply, so `data_received` decides after it.
-        if self.handling_events or not self.idle or self.transport.is_closing():
+        """Close a drained connection that is shutting down, or arm the keep-alive timer.
+
+        Keep-alive also runs while response bytes wait for flow-control credit, so a
+        peer that stops granting credit is closed once it has been silent that long.
+        """
+        # An eager task or a reset may get here mid-batch; a later frame may open a stream or queue a reply.
+        if self.handling_events or self.cycles or self.transport.is_closing():
             return
         if self.shutdown_requested:
-            self._close_connection()
+            if not self.conn.has_pending_send():
+                self._close_connection()
         elif self.timeout_keep_alive_task is None:
             self.timeout_keep_alive_task = self.loop.call_later(
                 self.timeout_keep_alive, self.timeout_keep_alive_handler
@@ -362,7 +364,6 @@ class RequestResponseCycle:
         message_event: asyncio.Event,
         on_response: Callable[[int], None],
         resume_reading: Callable[[], None],
-        on_reset: Callable[[], None],
     ) -> None:
         self.scope = scope
         self.conn = conn
@@ -376,7 +377,6 @@ class RequestResponseCycle:
         self.message_event = message_event
         self.on_response = on_response
         self.resume_reading = resume_reading
-        self.on_reset = on_reset
 
         # Connection state
         self.disconnected = False
@@ -421,8 +421,8 @@ class RequestResponseCycle:
                 self.logger.error(msg)
                 self.abort_stream()
         finally:
+            # Notify again even after a completed response: a reset drops zttp's queued bytes.
             self.on_response(self.stream.stream_id)
-            self.on_response = lambda stream_id: None
 
     def abort_stream(self) -> None:
         """Reset only this stream so sibling streams on the connection survive."""
@@ -431,8 +431,6 @@ class RequestResponseCycle:
         self.stream.reset()
         self.transport.write(self.conn.data_to_send())
         self.disconnected = True
-        # The reset dropped any response bytes zttp still held for this stream.
-        self.on_reset()
 
     async def send_500_response(self) -> None:
         response_start_event: HTTPResponseStartEvent = {
@@ -559,7 +557,6 @@ class RequestResponseCycle:
             self.message_event.set()
             self.transport.write(self.conn.data_to_send())
             self.on_response(self.stream.stream_id)
-            self.on_response = lambda stream_id: None
 
     async def receive(self) -> ASGIReceiveEvent:
         if not self.disconnected and not self.response_complete:

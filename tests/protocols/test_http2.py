@@ -943,10 +943,9 @@ def sent_body(buffer: bytes) -> tuple[int, bool]:
     return received, ended
 
 
-def grant_window(protocol: MockProtocol, stream_id: int) -> None:
-    increment = (100_000).to_bytes(4, "big")
-    protocol.data_received(frame(0x08, 0, 0, increment))
-    protocol.data_received(frame(0x08, 0, stream_id, increment))
+def grant_window(protocol: MockProtocol, stream_id: int, increment: int = 100_000) -> None:
+    protocol.data_received(frame(0x08, 0, 0, increment.to_bytes(4, "big")))
+    protocol.data_received(frame(0x08, 0, stream_id, increment.to_bytes(4, "big")))
 
 
 async def response_waiting_for_window(app: Callable[..., Any], **kwargs: Any) -> tuple[MockProtocol, zttp.Stream]:
@@ -982,16 +981,23 @@ async def test_goaway_waits_for_response_waiting_for_window():
     assert protocol.transport.is_closing()
 
 
-async def test_keep_alive_starts_after_response_waiting_for_window_is_sent():
+async def test_window_update_rearms_keep_alive_while_response_waits_for_window():
     protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
-    assert protocol.timeout_keep_alive_task is None
+    armed = protocol.timeout_keep_alive_task
+    assert armed is not None
 
-    protocol.loop.run_later(with_delay=5)
+    grant_window(protocol, stream.stream_id, increment=1_000)
+    assert protocol.conn.has_pending_send()
+    assert protocol.timeout_keep_alive_task is not None
+    assert protocol.timeout_keep_alive_task is not armed
     assert not protocol.transport.is_closing()
 
-    grant_window(protocol, stream.stream_id)
-    assert sent_body(protocol.transport.buffer) == (100_000, True)
+
+async def test_keep_alive_closes_peer_that_stops_granting_credit():
+    protocol, _ = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+
     protocol.loop.run_later(with_delay=5)
+    assert protocol.conn.has_pending_send()
     assert protocol.transport.is_closing()
 
 
