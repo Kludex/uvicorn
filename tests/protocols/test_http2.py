@@ -925,18 +925,112 @@ async def test_window_update_flushes_pending_response_data():
     protocol.data_received(frame(0x08, 0, stream.stream_id, increment))
     assert len(protocol.transport.buffer) > written
 
-    # Count the DATA payload on the wire directly: zttp's client cannot read a
-    # body larger than its own 64 KiB receive window.
+    assert sent_body(protocol.transport.buffer) == (len(body), True)
+
+
+def sent_body(buffer: bytes) -> tuple[int, bool]:
+    """Count the DATA payload on the wire and whether END_STREAM was sent.
+
+    zttp's client cannot read a body larger than its own 64 KiB receive window.
+    """
     i, received, ended = 0, 0, False
-    buffer = protocol.transport.buffer
     while i + 9 <= len(buffer):
         length = int.from_bytes(buffer[i : i + 3], "big")
         if buffer[i + 3] == 0x00:
             received += length
             ended = ended or bool(buffer[i + 4] & 0x01)
         i += 9 + length
-    assert received == len(body)
-    assert ended
+    return received, ended
+
+
+def grant_window(protocol: MockProtocol, stream_id: int) -> None:
+    increment = (100_000).to_bytes(4, "big")
+    protocol.data_received(frame(0x08, 0, 0, increment))
+    protocol.data_received(frame(0x08, 0, stream_id, increment))
+
+
+async def response_waiting_for_window(app: Callable[..., Any], **kwargs: Any) -> tuple[MockProtocol, zttp.Stream]:
+    protocol = get_connected_protocol(app, **kwargs)
+    client = H2Client()
+    stream = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+    assert not protocol.cycles
+    assert protocol.conn.has_pending_send()
+    return protocol, stream
+
+
+async def test_shutdown_waits_for_response_waiting_for_window():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000))
+
+    protocol.shutdown()
+    assert not protocol.transport.is_closing()
+
+    grant_window(protocol, stream.stream_id)
+    assert sent_body(protocol.transport.buffer) == (100_000, True)
+    assert protocol.transport.is_closing()
+
+
+async def test_goaway_waits_for_response_waiting_for_window():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000))
+
+    protocol.data_received(frame(0x07, 0, 0, (0).to_bytes(4, "big") + (0).to_bytes(4, "big")))
+    assert not protocol.transport.is_closing()
+
+    grant_window(protocol, stream.stream_id)
+    assert sent_body(protocol.transport.buffer) == (100_000, True)
+    assert protocol.transport.is_closing()
+
+
+async def test_keep_alive_starts_after_response_waiting_for_window_is_sent():
+    protocol, stream = await response_waiting_for_window(Response(b"x" * 100_000), timeout_keep_alive=5)
+    assert protocol.timeout_keep_alive_task is None
+
+    protocol.loop.run_later(with_delay=5)
+    assert not protocol.transport.is_closing()
+
+    grant_window(protocol, stream.stream_id)
+    assert sent_body(protocol.transport.buffer) == (100_000, True)
+    protocol.loop.run_later(with_delay=5)
+    assert protocol.transport.is_closing()
+
+
+async def test_shutdown_closes_after_app_error_drops_response_waiting_for_window():
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await Response(b"x" * 100_000)(scope, receive, send)
+        protocol.shutdown()
+        raise RuntimeError("after the response")
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+
+    assert not protocol.conn.has_pending_send()
+    assert protocol.transport.is_closing()
+
+
+async def test_reset_followed_by_request_in_one_read_does_not_arm_keep_alive():
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await release.wait()
+        await Response("done")(scope, receive, send)
+
+    protocol = get_connected_protocol(app, timeout_keep_alive=5)
+    client = H2Client()
+    first = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    first.reset()
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+
+    assert len(protocol.cycles) == 1
+    assert protocol.timeout_keep_alive_task is None
+    release.set()
+    await protocol.loop.run_one()
+    await protocol.loop.run_one()
 
 
 async def test_app_returning_value_resets_stream():
