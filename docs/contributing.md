@@ -1,13 +1,15 @@
 # Contributing
 
 Thank you for being interested in contributing to Uvicorn.
+
+Pull requests are only accepted from collaborators. Pull requests from anyone else are closed without review.
+If you found a bug or want a feature, start a [discussion](https://github.com/Kludex/uvicorn/discussions) instead.
+
 There are many ways you can contribute to the project:
 
-- Using Uvicorn on your stack and [reporting bugs/issues you find](https://github.com/Kludex/uvicorn/issues/new)
-- [Implementing new features and fixing bugs](https://github.com/Kludex/uvicorn/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-- [Review Pull Requests of others](https://github.com/Kludex/uvicorn/pulls)
-- Write documentation
-- Participate in discussions
+- Try Uvicorn and report the bugs you find in a [discussion](https://github.com/Kludex/uvicorn/discussions)
+- Help other users in [discussions](https://github.com/Kludex/uvicorn/discussions)
+- Point out gaps in the documentation
 
 ## Reporting Bugs, Issues or Feature Requests
 
@@ -22,7 +24,7 @@ or at the [github discussions tab](https://github.com/Kludex/uvicorn/discussions
 When creating a new topic in the discussions tab, possible bugs may be raised
 as a "Potential Issue" discussion, feature requests may be raised as an
 "Ideas" discussion. We can then determine if the discussion needs
-to be escalated into an "Issue" or not, or if we'd consider a pull request.
+to be escalated into an "Issue" or not.
 
 Try to be more descriptive as you can and in case of a bug report,
 provide as much information as possible like:
@@ -44,14 +46,12 @@ Some possibly useful tips for narrowing down potential issues...
 
 ## Development
 
-To start developing Uvicorn create a **fork** of the
-[Uvicorn repository](https://github.com/Kludex/uvicorn) on GitHub.
+*This section and the ones below are targeted at Uvicorn collaborators.*
 
-Then clone your fork with the following command replacing `YOUR-USERNAME` with
-your GitHub username:
+Clone the repository:
 
 ```shell
-$ git clone https://github.com/YOUR-USERNAME/uvicorn
+$ git clone https://github.com/Kludex/uvicorn
 ```
 
 You can now install the project and its dependencies using:
