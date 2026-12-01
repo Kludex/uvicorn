@@ -10,7 +10,7 @@ CLOSE_HEADER = (b"connection", b"close")
 HIGH_WATER_LIMIT = 65536
 
 
-def connection_deadline(max_age: float | None) -> float:
+def connection_deadline(max_age: int | None) -> float:
     """The time at which a connection opened now reaches `limit_connection_max_age`.
 
     Up to 10% early, so connections opened together do not all reconnect together.

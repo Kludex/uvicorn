@@ -299,7 +299,7 @@ def _parse_headers(ctx: click.Context, param: click.Parameter, value: tuple[str,
 )
 @click.option(
     "--limit-connection-max-age",
-    type=click.FloatRange(min=0),
+    type=click.IntRange(min=0),
     default=None,
     help="Close an HTTP connection after the response to the first request it receives once it is this many"
     " seconds old, minus a random jitter of up to 10%.",
@@ -446,7 +446,7 @@ def main(
     backlog: int,
     limit_max_requests: int,
     limit_max_requests_jitter: int,
-    limit_connection_max_age: float | None,
+    limit_connection_max_age: int | None,
     timeout_keep_alive: int,
     timeout_graceful_shutdown: int | None,
     timeout_worker_healthcheck: int,
@@ -557,7 +557,7 @@ def run(
     backlog: int = 2048,
     limit_max_requests: int | None = None,
     limit_max_requests_jitter: int = 0,
-    limit_connection_max_age: float | None = None,
+    limit_connection_max_age: int | None = None,
     timeout_keep_alive: int = 5,
     timeout_graceful_shutdown: int | None = None,
     timeout_worker_healthcheck: int = 5,

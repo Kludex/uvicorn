@@ -229,7 +229,7 @@ class Config:
         limit_concurrency: int | None = None,
         limit_max_requests: int | None = None,
         limit_max_requests_jitter: int = 0,
-        limit_connection_max_age: float | None = None,
+        limit_connection_max_age: int | None = None,
         backlog: int = 2048,
         timeout_keep_alive: int = 5,
         timeout_notify: int = 30,
