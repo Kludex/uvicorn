@@ -446,7 +446,7 @@ class RequestResponseCycle:
             for name, value in headers:
                 name = name.lower()
                 if name == b"connection":
-                    has_connection_close |= b"close" in value.lower()
+                    has_connection_close |= b"close" in [token.lower().strip() for token in value.split(b",")]
                 elif name == b"content-length":
                     has_content_length = True
                     self.expected_content_length = int(value.decode())

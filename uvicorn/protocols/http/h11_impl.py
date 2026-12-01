@@ -476,7 +476,8 @@ class RequestResponseCycle:
             headers = self.default_headers + list(message.get("headers", []))
 
             if (not self.keep_alive or CLOSE_HEADER in self.scope["headers"]) and not any(
-                name.lower() == b"connection" and b"close" in value.lower() for name, value in headers
+                name.lower() == b"connection" and b"close" in [token.lower().strip() for token in value.split(b",")]
+                for name, value in headers
             ):
                 headers = headers + [CLOSE_HEADER]
 
