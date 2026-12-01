@@ -90,6 +90,9 @@ With `--limit-connection-max-age`, a connection older than the limit closes afte
 * An idle connection is not closed because of its age, since the client may be sending a request on it at that moment. It closes on `--timeout-keep-alive` as usual.
 * Each connection's limit is up to 10% shorter than the value you set, picked at random. Connections opened together, for example right after a deploy, then do not all reconnect together.
 
+!!! note "You do not need this behind a proxy that balances per request"
+    A proxy such as nginx, Envoy, or an application load balancer picks a server for every request, so traffic already spreads across replicas. The same goes for clients that open short-lived connections, such as browsers.
+
 ### Concurrency and backlog
 
 `--limit-concurrency` and `--backlog` operate at different layers and do not interact. It is a common misconception that requests refused by `--limit-concurrency` are held in the `--backlog`; they are not.
