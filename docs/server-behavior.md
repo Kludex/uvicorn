@@ -73,6 +73,22 @@ Uvicorn provides the following resource limiting:
 * Concurrency (`--limit-concurrency`). Defaults to `None`. If set, this provides a maximum number of concurrent tasks *or* open connections that should be allowed. Any new requests that arrive once this limit has been reached will result in a "503 Service Unavailable" response. Setting this value to a limit that you know your servers are able to support will help ensure reliable resource usage, even against significantly over-resourced servers.
 * Backlog (`--backlog`). Defaults to `2048`. The maximum number of connections the operating system will hold in the socket's accept queue before the worker accepts them. This is passed straight to the listening socket's `listen()` call.
 * Max requests (`--limit-max-requests`). Defaults to `None`. If set, this provides a maximum number of HTTP requests that will be serviced before terminating a process. Together with a process manager this can be used to prevent memory leaks from impacting long running processes.
+* Connection max age (`--limit-connection-max-age`). Defaults to `None`. If set, a connection older than this many seconds closes after the next request it serves. See [Connection max age](#connection-max-age).
+
+### Connection max age
+
+```shell
+uvicorn main:app --limit-connection-max-age 300
+```
+
+A client reuses one keep-alive connection for many requests. A load balancer that balances per connection, such as a Kubernetes `Service`, picks the server only when the connection opens. A busy client therefore stays on the same process, and replicas added by a scale-up get none of its traffic.
+
+With `--limit-connection-max-age`, a connection older than the limit closes after the next request it serves. The client reconnects and is balanced again.
+
+* On HTTP/1.1, the response carries `Connection: close`, and the connection closes once it is sent.
+* On HTTP/2, Uvicorn sends `GOAWAY` when the request arrives. It still serves the streams the client opened before reading it, then closes the connection.
+* An idle connection is not closed because of its age, since the client may be sending a request on it at that moment. It closes on `--timeout-keep-alive` as usual.
+* Each connection's limit is up to 10% shorter than the value you set, picked at random. Connections opened together, for example right after a deploy, then do not all reconnect together.
 
 ### Concurrency and backlog
 

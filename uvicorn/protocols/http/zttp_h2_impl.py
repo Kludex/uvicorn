@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import time
 from collections.abc import Callable, Generator
 from typing import Any, ClassVar, Literal
 from urllib.parse import unquote
@@ -21,7 +22,12 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import (
+    HIGH_WATER_LIMIT,
+    FlowControl,
+    connection_deadline,
+    service_unavailable,
+)
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -60,6 +66,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = connection_deadline(config.limit_connection_max_age)
 
         # Shared server state
         self.server_state = server_state
@@ -73,6 +80,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.client: tuple[str, int] | None = None
         self.scheme: Literal["http", "https"] | None = None
         self.shutdown_requested = False
+        self.draining = False
         self.handling_events = False
 
         # Per-stream state, keyed by HTTP/2 stream id
@@ -214,6 +222,11 @@ class ZttpH2Protocol(asyncio.Protocol):
             "extensions": {"http.response.early_hint": {}, "http.response.trailers": {}},
         }
 
+        if not self.draining and time.monotonic() >= self.deadline:
+            # Ask the client to move to a new connection. Streams it opens before it reads this are still served.
+            self.draining = True
+            self.conn.close(0, 2**31 - 1)
+
         # Refuse new streams once a shutdown began, and handle 503 responses
         # when 'limit_concurrency' is exceeded.
         if self.shutdown_requested:
@@ -306,7 +319,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         # With an eager task factory an app can finish mid-batch, before a later frame opens a stream or queues a reply.
         if self.handling_events or self.cycles or self.transport.is_closing():
             return
-        if self.shutdown_requested and not self.conn.has_pending_send():
+        if (self.shutdown_requested or self.draining) and not self.conn.has_pending_send():
             self._close_connection()
         elif self.timeout_keep_alive_task is None:
             self.timeout_keep_alive_task = self.loop.call_later(

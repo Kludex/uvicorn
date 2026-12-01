@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import http
 import logging
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -22,7 +23,13 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import CLOSE_HEADER, HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import (
+    CLOSE_HEADER,
+    HIGH_WATER_LIMIT,
+    FlowControl,
+    connection_deadline,
+    service_unavailable,
+)
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -69,6 +76,7 @@ class H11Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = connection_deadline(config.limit_connection_max_age)
 
         # Shared server state
         self.server_state = server_state
@@ -245,6 +253,7 @@ class H11Protocol(asyncio.Protocol):
                     message_event=asyncio.Event(),
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = time.monotonic() < self.deadline
                 if self.config.reset_contextvars:
                     # Opt-in workaround for https://github.com/python/cpython/issues/140947:
                     # asyncio can leak context vars between tasks. Hides context set in the
@@ -466,7 +475,9 @@ class RequestResponseCycle:
             status = message["status"]
             headers = self.default_headers + list(message.get("headers", []))
 
-            if CLOSE_HEADER in self.scope["headers"] and CLOSE_HEADER not in headers:
+            if (not self.keep_alive or CLOSE_HEADER in self.scope["headers"]) and not any(
+                name.lower() == b"connection" and b"close" in value.lower() for name, value in headers
+            ):
                 headers = headers + [CLOSE_HEADER]
 
             if self.access_log:

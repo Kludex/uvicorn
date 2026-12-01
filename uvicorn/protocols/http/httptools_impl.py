@@ -5,6 +5,7 @@ import contextvars
 import http
 import logging
 import re
+import time
 import urllib
 from asyncio.events import TimerHandle
 from collections import deque
@@ -22,7 +23,12 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import (
+    HIGH_WATER_LIMIT,
+    FlowControl,
+    connection_deadline,
+    service_unavailable,
+)
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -76,6 +82,7 @@ class HttpToolsProtocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = connection_deadline(config.limit_connection_max_age)
 
         # Global state
         self.server_state = server_state
@@ -286,7 +293,7 @@ class HttpToolsProtocol(asyncio.Protocol):
             default_headers=self.server_state.default_headers,
             message_event=asyncio.Event(),
             expect_100_continue=self.expect_100_continue,
-            keep_alive=http_version != "1.0" and self.parser.should_keep_alive(),
+            keep_alive=http_version != "1.0" and self.parser.should_keep_alive() and time.monotonic() < self.deadline,
             on_response=self.on_response_complete,
         )
         if existing_cycle is None or existing_cycle.response_complete:
