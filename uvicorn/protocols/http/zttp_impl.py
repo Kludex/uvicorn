@@ -20,7 +20,7 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import CLOSE_HEADER, HIGH_WATER_LIMIT, FlowControl, service_unavailable
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -433,9 +433,12 @@ class RequestResponseCycle:
 
             has_content_length = False
             has_transfer_encoding = False
+            has_connection_close = False
             for name, value in headers:
                 name = name.lower()
-                if name == b"content-length":
+                if name == b"connection":
+                    has_connection_close |= b"close" in [token.lower().strip() for token in value.split(b",")]
+                elif name == b"content-length":
                     has_content_length = True
                     self.expected_content_length = int(value.decode())
                 elif name == b"transfer-encoding":
@@ -451,6 +454,9 @@ class RequestResponseCycle:
                 headers = [(name, value) for name, value in headers if name.lower() != b"content-length"]
                 has_content_length = False
                 self.expected_content_length = 0
+
+            if not self.keep_alive and not has_connection_close:
+                headers = headers + [CLOSE_HEADER]
 
             # zttp refuses to frame the body unless the response declares
             # Content-Length or Transfer-Encoding, so add chunked encoding
