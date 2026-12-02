@@ -466,7 +466,10 @@ class RequestResponseCycle:
             status = message["status"]
             headers = self.default_headers + list(message.get("headers", []))
 
-            if CLOSE_HEADER in self.scope["headers"] and CLOSE_HEADER not in headers:
+            if (not self.keep_alive or CLOSE_HEADER in self.scope["headers"]) and not any(
+                name.lower() == b"connection" and b"close" in [token.lower().strip() for token in value.split(b",")]
+                for name, value in headers
+            ):
                 headers = headers + [CLOSE_HEADER]
 
             if self.access_log:
