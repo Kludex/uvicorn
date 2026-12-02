@@ -888,7 +888,18 @@ async def test_shutdown_during_request(http_protocol_cls: type[HTTPProtocol]):
     protocol.shutdown()  # type: ignore[attr-defined]
     await protocol.loop.run_one()
     assert b"HTTP/1.1 204 No Content" in protocol.transport.buffer
-    assert b"connection: close" in protocol.transport.buffer.lower()
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
+    assert protocol.transport.is_closing()
+
+
+async def test_shutdown_during_request_keeps_app_connection_close_header(http_protocol_cls: type[HTTPProtocol]):
+    app = Response("Hello, world", media_type="text/plain", headers={"connection": "close"})
+
+    protocol = get_connected_protocol(app, http_protocol_cls)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    protocol.shutdown()  # type: ignore[attr-defined]
+    await protocol.loop.run_one()
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
     assert protocol.transport.is_closing()
 
 
