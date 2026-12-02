@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import time
+import random
 from collections.abc import Callable, Generator
 from typing import Any, ClassVar, Literal
 from urllib.parse import unquote
@@ -22,12 +22,7 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import (
-    HIGH_WATER_LIMIT,
-    FlowControl,
-    connection_deadline,
-    service_unavailable,
-)
+from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
 from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
 from uvicorn.server import ServerState
 
@@ -66,7 +61,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
-        self.deadline = connection_deadline(config.limit_connection_max_age)
+        self.max_age_task: asyncio.TimerHandle | None = None
+        self.max_age_reached = False
 
         # Shared server state
         self.server_state = server_state
@@ -98,6 +94,11 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.client = get_remote_addr(transport)
         self.scheme = "https" if is_ssl(transport) else "http"
 
+        if self.config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            max_age = self.config.limit_connection_max_age * random.uniform(0.9, 1)
+            self.max_age_task = self.loop.call_later(max_age, self.max_age_handler)
+
         self.conn.initiate_connection()
         self.flush()
 
@@ -107,6 +108,8 @@ class ZttpH2Protocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.connections.discard(self)
+        if self.max_age_task is not None:
+            self.max_age_task.cancel()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -124,6 +127,9 @@ class ZttpH2Protocol(asyncio.Protocol):
 
     def eof_received(self) -> None:
         pass
+
+    def max_age_handler(self) -> None:
+        self.max_age_reached = True
 
     def _unset_keepalive_if_required(self) -> None:
         if self.timeout_keep_alive_task is not None:
@@ -222,7 +228,7 @@ class ZttpH2Protocol(asyncio.Protocol):
             "extensions": {"http.response.early_hint": {}, "http.response.trailers": {}},
         }
 
-        if not self.draining and time.monotonic() >= self.deadline:
+        if self.max_age_reached and not self.draining:
             # Ask the client to move to a new connection. Streams it opens before it reads this are still served.
             self.draining = True
             self.conn.close(0, 2**31 - 1)

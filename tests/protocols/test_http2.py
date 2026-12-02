@@ -856,6 +856,7 @@ async def test_limit_connection_max_age():
         await response(scope, receive, send)
 
     protocol = get_connected_protocol(app, limit_connection_max_age=0)
+    protocol.loop.run_later(with_delay=0)
     client = H2Client()
 
     first = client.request(b"GET", b"/")
@@ -892,6 +893,14 @@ async def test_limit_connection_max_age_not_reached():
     events = client.events(protocol.transport.buffer)
     assert not any(isinstance(event, zttp.GoAway) for event in events)
     assert not protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age_timer_cancelled_on_disconnect():
+    app = Response("Hello, world", media_type="text/plain")
+    protocol = get_connected_protocol(app, limit_connection_max_age=3600)
+
+    protocol.connection_lost(None)
+    assert not protocol.loop._later
 
 
 async def test_goaway_closes_idle_connection():
