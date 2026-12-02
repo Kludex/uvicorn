@@ -91,7 +91,7 @@ With `--limit-connection-max-age`, a connection older than the limit closes afte
 * Each connection's limit is up to 10% shorter than the value you set, picked at random. Connections opened together, for example right after a deploy, then do not all reconnect together.
 
 !!! note "You do not need this behind a proxy that balances per request"
-    A proxy such as nginx, Envoy, or an application load balancer picks a server for every request, so traffic already spreads across replicas. The same goes for clients that open short-lived connections, such as browsers.
+    A proxy such as nginx, Envoy, or an application load balancer can pick a Uvicorn replica for every request, so traffic already spreads across replicas. This only holds when the proxy knows the replicas themselves. A proxy that forwards to a Kubernetes `Service` address is balanced per connection again.
 
 ### Concurrency and backlog
 
