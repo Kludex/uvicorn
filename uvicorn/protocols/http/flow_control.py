@@ -1,23 +1,10 @@
 import asyncio
-import math
-import random
-import time
 
 from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, Scope
 
 CLOSE_HEADER = (b"connection", b"close")
 
 HIGH_WATER_LIMIT = 65536
-
-
-def connection_deadline(max_age: int | None) -> float:
-    """The time at which a connection opened now reaches `limit_connection_max_age`.
-
-    Up to 10% early, so connections opened together do not all reconnect together.
-    """
-    if max_age is None:
-        return math.inf
-    return time.monotonic() + max_age * random.uniform(0.9, 1)
 
 
 class FlowControl:
