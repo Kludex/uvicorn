@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import http
 import logging
+import random
 import re
 import urllib
 from asyncio.events import TimerHandle
@@ -76,6 +77,8 @@ class HttpToolsProtocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.max_age_task: TimerHandle | None = None
+        self.max_age_reached = False
 
         # Global state
         self.server_state = server_state
@@ -108,12 +111,19 @@ class HttpToolsProtocol(asyncio.Protocol):
         self.client = get_remote_addr(transport)
         self.scheme = "https" if is_ssl(transport) else "http"
 
+        if self.config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            max_age = self.config.limit_connection_max_age * random.uniform(0.9, 1)
+            self.max_age_task = self.loop.call_later(max_age, self.max_age_handler)
+
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
             self.logger.log(TRACE_LOG_LEVEL, "%sHTTP connection made", prefix)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.connections.discard(self)
+        if self.max_age_task is not None:
+            self.max_age_task.cancel()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -133,6 +143,9 @@ class HttpToolsProtocol(asyncio.Protocol):
 
     def eof_received(self) -> None:
         pass
+
+    def max_age_handler(self) -> None:
+        self.max_age_reached = True
 
     def _unset_keepalive_if_required(self) -> None:
         if self.timeout_keep_alive_task is not None:
@@ -188,6 +201,8 @@ class HttpToolsProtocol(asyncio.Protocol):
             self.logger.log(TRACE_LOG_LEVEL, "%sUpgrading to WebSocket", prefix)
 
         self.connections.discard(self)
+        if self.max_age_task is not None:
+            self.max_age_task.cancel()
         method = self.scope["method"].encode()
         output = [method, b" ", self.url, b" HTTP/1.1\r\n"]
         for name, value in self.scope["headers"]:
@@ -286,7 +301,7 @@ class HttpToolsProtocol(asyncio.Protocol):
             default_headers=self.server_state.default_headers,
             message_event=asyncio.Event(),
             expect_100_continue=self.expect_100_continue,
-            keep_alive=http_version != "1.0" and self.parser.should_keep_alive(),
+            keep_alive=http_version != "1.0" and self.parser.should_keep_alive() and not self.max_age_reached,
             on_response=self.on_response_complete,
         )
         if existing_cycle is None or existing_cycle.response_complete:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import random
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -52,6 +53,8 @@ class ZttpProtocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.max_age_task: asyncio.TimerHandle | None = None
+        self.max_age_reached = False
 
         # Shared server state
         self.server_state = server_state
@@ -82,12 +85,19 @@ class ZttpProtocol(asyncio.Protocol):
         self.client = get_remote_addr(transport)
         self.scheme = "https" if is_ssl(transport) else "http"
 
+        if self.config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            max_age = self.config.limit_connection_max_age * random.uniform(0.9, 1)
+            self.max_age_task = self.loop.call_later(max_age, self.max_age_handler)
+
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
             self.logger.log(TRACE_LOG_LEVEL, "%sHTTP connection made", prefix)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.connections.discard(self)
+        if self.max_age_task is not None:
+            self.max_age_task.cancel()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -105,6 +115,9 @@ class ZttpProtocol(asyncio.Protocol):
 
     def eof_received(self) -> None:
         pass
+
+    def max_age_handler(self) -> None:
+        self.max_age_reached = True
 
     def _unset_keepalive_if_required(self) -> None:
         if self.timeout_keep_alive_task is not None:
@@ -199,6 +212,7 @@ class ZttpProtocol(asyncio.Protocol):
                     expect_100_continue=event.expect_continue,
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = not self.max_age_reached
                 if event.end_stream:
                     self.cycle.more_body = False
                     self.cycle.message_event.set()
@@ -236,6 +250,8 @@ class ZttpProtocol(asyncio.Protocol):
             self.logger.log(TRACE_LOG_LEVEL, "%sUpgrading to WebSocket", prefix)
 
         self.connections.discard(self)
+        if self.max_age_task is not None:
+            self.max_age_task.cancel()
         output = bytearray(event.method + b" " + event.target + b" HTTP/1.1\r\n")
         for name, value in self.headers:
             output += name + b": " + value + b"\r\n"
