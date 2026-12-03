@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
+import random
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -52,6 +55,10 @@ class ZttpProtocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = math.inf
+        if config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
 
         # Shared server state
         self.server_state = server_state
@@ -199,6 +206,7 @@ class ZttpProtocol(asyncio.Protocol):
                     expect_100_continue=event.expect_continue,
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = time.monotonic() < self.deadline
                 if event.end_stream:
                     self.cycle.more_body = False
                     self.cycle.message_event.set()
