@@ -134,6 +134,13 @@ def test_cli_uds_bind_failure_preserves_file(short_socket_name: str, options: li
 
 
 @UDS_REQUIRED
+def test_cli_uds_unusable_path_exits_with_startup_failure() -> None:  # pragma: py-win32
+    result = CliRunner().invoke(cli, ["tests.test_main:app", "--uds", "a" * 5000, "--workers=2"])
+
+    assert result.exit_code == STARTUP_FAILURE
+
+
+@UDS_REQUIRED
 @pytest.mark.parametrize("options", [["--loop=asyncio", "--limit-max-requests=0"], ["--workers=2"], ["--reload"]])
 def test_cli_uds_removed_on_exit(
     short_socket_name: str, monkeypatch: pytest.MonkeyPatch, options: list[str]

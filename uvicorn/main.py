@@ -645,7 +645,7 @@ def run(
     except KeyboardInterrupt:  # pragma: full coverage
         pass
     finally:
-        if config.uds and Path(config.uds).is_socket():
+        if config.uds and os.path.exists(config.uds) and Path(config.uds).is_socket():
             os.remove(config.uds)  # pragma: py-win32
 
     if not server.started and not config.should_reload and config.workers == 1:
