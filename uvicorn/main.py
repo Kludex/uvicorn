@@ -9,6 +9,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from configparser import RawConfigParser
+from pathlib import Path
 from typing import IO, Any, get_args
 
 import click
@@ -631,7 +632,6 @@ def run(
         config.load_app()
 
     server = Server(config=config)
-    sock = None
 
     try:
         if config.should_reload:
@@ -645,7 +645,7 @@ def run(
     except KeyboardInterrupt:  # pragma: full coverage
         pass
     finally:
-        if config.uds and (sock or server.started) and os.path.exists(config.uds):
+        if config.uds and Path(config.uds).is_socket():
             os.remove(config.uds)  # pragma: py-win32
 
     if not server.started and not config.should_reload and config.workers == 1:

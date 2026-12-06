@@ -16,6 +16,7 @@ from uvicorn.config import STARTUP_FAILURE, Config
 from uvicorn.main import main as cli
 from uvicorn.server import Server
 from uvicorn.supervisors import ChangeReload, Multiprocess
+from uvicorn.supervisors.basereload import BaseReload
 
 UDS_REQUIRED = pytest.mark.skipif(sys.platform == "win32", reason="require unix-like system")
 HEADERS = "Content-Security-Policy:default-src 'self'; script-src https://example.com"
@@ -121,7 +122,7 @@ def test_cli_call_multiprocess_run() -> None:
 
 
 @UDS_REQUIRED
-@pytest.mark.parametrize("options", [[], ["--workers=2"]])
+@pytest.mark.parametrize("options", [[], ["--workers=2"], ["--reload"]])
 def test_cli_uds_bind_failure_preserves_file(short_socket_name: str, options: list[str]) -> None:  # pragma: py-win32
     path = Path(short_socket_name)
     path.write_text("sentinel")
@@ -133,15 +134,16 @@ def test_cli_uds_bind_failure_preserves_file(short_socket_name: str, options: li
 
 
 @UDS_REQUIRED
-@pytest.mark.parametrize("options", [["--loop=asyncio", "--limit-max-requests=0"], ["--workers=2"]])
+@pytest.mark.parametrize("options", [["--loop=asyncio", "--limit-max-requests=0"], ["--workers=2"], ["--reload"]])
 def test_cli_uds_removed_on_exit(
     short_socket_name: str, monkeypatch: pytest.MonkeyPatch, options: list[str]
 ) -> None:  # pragma: py-win32
-    def supervise(supervisor: Multiprocess) -> None:
+    def supervise(supervisor: Multiprocess | BaseReload) -> None:
         for sock in supervisor.sockets:
             sock.close()
 
     monkeypatch.setattr(Multiprocess, "run", supervise)
+    monkeypatch.setattr(ChangeReload, "run", supervise)
     result = CliRunner().invoke(cli, ["tests.test_main:app", "--uds", short_socket_name, *options])
 
     assert result.exit_code == 0
