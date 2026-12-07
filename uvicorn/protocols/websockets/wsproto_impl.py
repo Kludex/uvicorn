@@ -205,19 +205,20 @@ class WSProtocol(asyncio.Protocol):
 
     def shutdown(self) -> None:
         self.stop_keepalive()
-        if self.close_sent:
-            if self.close_timer is not None:
-                self.close_timer.cancel()
-                self.close_timer = None
+        if self.close_timer is not None:
+            return
+        if self.close_sent or not self.handshake_complete or self.response_started:
+            self.send_500_response()
             self.transport.close()
             return
-        if self.handshake_complete and not self.response_started:
-            self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
-            output = self.conn.send(wsproto.events.CloseConnection(code=1012))
-            self.transport.write(output)
-        else:
-            self.send_500_response()
-        self.transport.close()
+        self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        output = self.conn.send(wsproto.events.CloseConnection(code=1012))
+        self.transport.write(output)
+        self.close_sent = True
+        if self.read_paused:
+            self.read_paused = False
+            self.transport.resume_reading()
+        self.close_timer = self.loop.call_later(self.close_timeout, self.transport.close)
 
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)

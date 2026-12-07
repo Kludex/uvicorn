@@ -1808,14 +1808,96 @@ async def test_connection_lost_cancels_the_pending_close_timer(
 
 
 async def test_shutdown_while_the_close_reply_is_pending(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
-    """Test that server shutdown does not send a second close frame during the handshake."""
+    """Test that server shutdown keeps waiting for the peer close frame, without sending a second one."""
     async with MockWebSocketConnection(accept_then_close_app, ws_protocol_cls, http_protocol_cls) as connection:
         await connection.app_finished()
         assert not connection.transport_closed
 
         connection.shutdown()
+        assert not connection.transport_closed
+        assert connection.awaiting_close_reply
+
+        connection.reply_to_server_close()
+        assert connection.transport_closed
+
+
+async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that the close frame of a server shutdown leaves the transport open until the peer echoes it.
+
+    Closing it right away makes the peer's reply (RFC 6455 5.5.1) land on a closed socket,
+    which the kernel answers with a TCP RST that can reach the peer in place of the close frame.
+    """
+    accepted = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await receive()  # websocket.disconnect
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        await connection.app_finished()
+        assert not connection.transport_closed
+        assert connection.awaiting_close_reply
+
+        connection.reply_to_server_close()
         assert connection.transport_closed
         assert not connection.awaiting_close_reply
+
+
+async def test_shutdown_gives_up_when_the_peer_never_replies(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that a peer that never echoes the shutdown close frame cannot keep the connection."""
+    accepted = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await receive()  # websocket.disconnect
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls, close_timeout=0) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        await connection.app_finished()
+        # The zero-delay close timer fires on the next event-loop iteration.
+        await asyncio.sleep(0)
+        assert connection.transport_closed
+
+
+async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that shutdown resumes paused reads, so the peer close frame can be received."""
+    accepted = asyncio.Event()
+    shutdown_requested = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        # Return without consuming the queued message, leaving reads paused.
+        await shutdown_requested.wait()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.send_text("x")
+        assert connection.reading_paused
+
+        connection.shutdown()
+        shutdown_requested.set()
+        await connection.app_finished()
+        assert not connection.reading_paused
+        assert not connection.transport_closed
+
+        connection.reply_to_server_close()
+        assert connection.transport_closed
 
 
 async def test_shutdown_during_denial_response(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
