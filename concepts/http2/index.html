@@ -656,6 +656,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#flow-control-and-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Flow Control and Shutdown
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#current-limitations" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1138,6 +1149,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#flow-control-and-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Flow Control and Shutdown
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#current-limitations" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1476,6 +1498,26 @@ call results through <code>grpc-status</code> and optional <code>grpc-message</c
 </code></pre></div>
 <p>Your client must send <code>TE: trailers</code> to receive them. Set <code>more_trailers=True</code>
 to send more than one trailer message; Uvicorn combines their headers and completes the response on the last message.</p>
+<h2 id="flow-control-and-shutdown">Flow Control and Shutdown<a class="headerlink" href="#flow-control-and-shutdown" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>uvicorn<span class="w"> </span>main:app<span class="w"> </span>--http<span class="w"> </span>zttp<span class="w"> </span>--http2<span class="w"> </span>--timeout-keep-alive<span class="w"> </span><span class="m">5</span><span class="w"> </span>--timeout-graceful-shutdown<span class="w"> </span><span class="m">30</span>
+</code></pre></div>
+<p>HTTP/2 lets the client limit how much response data it accepts. When your app finishes a response
+faster than the client accepts it, Uvicorn keeps the rest queued and sends it as the client grants more
+credit with <code>WINDOW_UPDATE</code> frames.</p>
+<p>The connection stays open until the queued bytes are sent:</p>
+<ul>
+<li><strong>Graceful shutdown</strong> refuses new streams with <code>503</code> and closes the connection once the last response
+  is fully sent.</li>
+<li><strong>A client <code>GOAWAY</code></strong> is handled the same way.</li>
+<li><strong><code>--timeout-keep-alive</code></strong> still applies. Once no request is in flight, it restarts on every frame the
+  client sends, so it closes a client that stops granting credit after it has been silent that long, and the
+  rest of its response is dropped.</li>
+</ul>
+<div class="admonition tip">
+<p class="admonition-title">Bound graceful shutdown with <code>--timeout-graceful-shutdown</code></p>
+<p>A client that keeps granting credit slowly can hold a connection open for as long as its response takes.
+Without <code>--timeout-graceful-shutdown</code>, shutdown waits for it.</p>
+</div>
 <h2 id="current-limitations">Current Limitations<a class="headerlink" href="#current-limitations" title="Permanent link">&para;</a></h2>
 <p>The implementation is young, and some protocol features are not complete yet:</p>
 <ul>

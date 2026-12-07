@@ -517,6 +517,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#connection-max-age" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Connection max age
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#concurrency-and-backlog" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1190,6 +1201,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#connection-max-age" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Connection max age
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#concurrency-and-backlog" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1336,7 +1358,23 @@
 <li>Concurrency (<code>--limit-concurrency</code>). Defaults to <code>None</code>. If set, this provides a maximum number of concurrent tasks <em>or</em> open connections that should be allowed. Any new requests that arrive once this limit has been reached will result in a "503 Service Unavailable" response. Setting this value to a limit that you know your servers are able to support will help ensure reliable resource usage, even against significantly over-resourced servers.</li>
 <li>Backlog (<code>--backlog</code>). Defaults to <code>2048</code>. The maximum number of connections the operating system will hold in the socket's accept queue before the worker accepts them. This is passed straight to the listening socket's <code>listen()</code> call.</li>
 <li>Max requests (<code>--limit-max-requests</code>). Defaults to <code>None</code>. If set, this provides a maximum number of HTTP requests that will be serviced before terminating a process. Together with a process manager this can be used to prevent memory leaks from impacting long running processes.</li>
+<li>Connection max age (<code>--limit-connection-max-age</code>). Defaults to <code>None</code>. If set, a connection older than this many seconds closes after the next request it serves. See <a href="#connection-max-age">Connection max age</a>.</li>
 </ul>
+<h3 id="connection-max-age">Connection max age<a class="headerlink" href="#connection-max-age" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>uvicorn<span class="w"> </span>main:app<span class="w"> </span>--limit-connection-max-age<span class="w"> </span><span class="m">300</span>
+</code></pre></div>
+<p>A client reuses one keep-alive connection for many requests. A load balancer that balances per connection, such as a Kubernetes <code>Service</code>, picks the server only when the connection opens. A busy client therefore stays on the same process, and replicas added by a scale-up get none of its traffic.</p>
+<p>With <code>--limit-connection-max-age</code>, a connection older than the limit closes after the next request it serves. The client reconnects and is balanced again.</p>
+<ul>
+<li>On HTTP/1.1, the response carries <code>Connection: close</code>, and the connection closes once it is sent.</li>
+<li>On HTTP/2, Uvicorn sends <code>GOAWAY</code> when the request arrives. It still serves the streams the client opened before reading it, then closes the connection.</li>
+<li>An idle connection is not closed because of its age, since the client may be sending a request on it at that moment. It closes on <code>--timeout-keep-alive</code> as usual.</li>
+<li>Each connection's limit is up to 10% shorter than the value you set, picked at random. Connections opened together, for example right after a deploy, then do not all reconnect together.</li>
+</ul>
+<div class="admonition note">
+<p class="admonition-title">You do not need this behind a proxy that balances per request</p>
+<p>A proxy such as nginx, Envoy, or an application load balancer can pick a Uvicorn replica for every request, so traffic already spreads across replicas. This only holds when the proxy knows the replicas themselves. A proxy that forwards to a Kubernetes <code>Service</code> address is balanced per connection again.</p>
+</div>
 <h3 id="concurrency-and-backlog">Concurrency and backlog<a class="headerlink" href="#concurrency-and-backlog" title="Permanent link">&para;</a></h3>
 <p><code>--limit-concurrency</code> and <code>--backlog</code> operate at different layers and do not interact. It is a common misconception that requests refused by <code>--limit-concurrency</code> are held in the <code>--backlog</code>; they are not.</p>
 <p><strong><code>--limit-concurrency</code> is an application-level gate.</strong> When a request's headers have been fully received, Uvicorn checks whether the number of open connections <em>or</em> the number of in-flight request/response tasks has reached the limit. If so, it responds immediately with a "503 Service Unavailable" - the request is <strong>not</strong> queued and does <strong>not</strong> wait for a slot to free up. Both counts include the connection serving the current request, so a value of <code>N</code> admits at most <code>N - 1</code> <em>other</em> concurrent requests; in particular a value of <code>1</code> refuses every request. Note that the open-connection count includes idle keep-alive connections, so those also consume the budget: once the number of open connections reaches the limit, further requests are refused even if few requests are actively being processed. Because the check only runs after a connection has been accepted, <code>--limit-concurrency</code> does not stop connections from being accepted in the first place - that is governed by <code>--backlog</code>.</p>
