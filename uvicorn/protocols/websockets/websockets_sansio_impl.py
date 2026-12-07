@@ -170,20 +170,24 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
 
     def shutdown(self) -> None:
         self.stop_keepalive()
-        if self.close_sent:
-            if self.close_timer is not None:
-                self.close_timer.cancel()
-                self.close_timer = None
+        if self.close_timer is not None:
+            return
+        if self.close_sent or not self.handshake_complete or self.initial_response is not None:
+            self.send_500_response()
             self.transport.close()
             return
-        if self.handshake_complete and self.initial_response is None:
-            self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
-            self.conn.send_close(1012)
-            output = self.conn.data_to_send()
-            self.transport.write(b"".join(output))
-        else:
-            self.send_500_response()
-        self.transport.close()
+        self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        self.disconnected = True
+        # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
+        self.writable.set()
+        self.conn.send_close(1012)
+        output = self.conn.data_to_send()
+        self.transport.write(b"".join(output))
+        self.close_sent = True
+        if self.read_paused:
+            self.read_paused = False
+            self.transport.resume_reading()
+        self.close_timer = self.loop.call_later(self.close_timeout, self.transport.close)
 
     def data_received(self, data: bytes) -> None:
         self.conn.receive_data(data)

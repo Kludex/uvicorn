@@ -155,7 +155,7 @@ class WebSocketProtocol(WebSocketServerProtocol):
             self.fail_connection(1012)
         else:
             self.send_500_response()
-        self.transport.close()
+            self.transport.close()
 
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
