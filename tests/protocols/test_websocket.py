@@ -1947,6 +1947,33 @@ async def test_send_after_peer_close_raises_client_disconnected(
         await asyncio.wait_for(send_failed.wait(), timeout=1)
 
 
+async def test_send_after_shutdown_raises_client_disconnected(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that a send after the shutdown close frame fails as a disconnect, while the peer reply is pending."""
+    accepted = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        message = await receive()
+        assert message == {"type": "websocket.disconnect", "code": 1012}
+        try:
+            await send({"type": "websocket.send", "text": "x"})
+        except OSError:
+            send_failed.set()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        await connection.app_finished()
+        assert send_failed.is_set()
+        assert connection.awaiting_close_reply
+
+
 async def test_connection_lost_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
     """Test that connection loss releases a send blocked on backpressure."""
     accepted = asyncio.Event()

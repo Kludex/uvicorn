@@ -212,6 +212,7 @@ class WSProtocol(asyncio.Protocol):
             self.transport.close()
             return
         self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        self.disconnected = True
         output = self.conn.send(wsproto.events.CloseConnection(code=1012))
         self.transport.write(output)
         self.close_sent = True

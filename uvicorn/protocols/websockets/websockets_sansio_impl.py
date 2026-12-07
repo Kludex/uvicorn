@@ -177,6 +177,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             self.transport.close()
             return
         self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        self.disconnected = True
         self.conn.send_close(1012)
         output = self.conn.data_to_send()
         self.transport.write(b"".join(output))
