@@ -4,6 +4,9 @@ import asyncio
 import contextvars
 import http
 import logging
+import math
+import random
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -69,6 +72,10 @@ class H11Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = math.inf
+        if config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
 
         # Shared server state
         self.server_state = server_state
@@ -245,6 +252,7 @@ class H11Protocol(asyncio.Protocol):
                     message_event=asyncio.Event(),
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = time.monotonic() < self.deadline
                 if self.config.reset_contextvars:
                     # Opt-in workaround for https://github.com/python/cpython/issues/140947:
                     # asyncio can leak context vars between tasks. Hides context set in the
