@@ -1630,6 +1630,10 @@ class MockWebSocketConnection:
     def awaiting_close_reply(self) -> bool:
         return self._protocol.close_timer is not None
 
+    @property
+    def bytes_written(self) -> int:
+        return len(self._transport.buffer)
+
     # Internals.
 
     def _stage(self, flush: bool) -> None:
@@ -1813,7 +1817,9 @@ async def test_shutdown_while_the_close_reply_is_pending(ws_protocol_cls: WSProt
         await connection.app_finished()
         assert not connection.transport_closed
 
+        bytes_written = connection.bytes_written
         connection.shutdown()
+        assert connection.bytes_written == bytes_written
         assert not connection.transport_closed
         assert connection.awaiting_close_reply
 
@@ -1970,6 +1976,41 @@ async def test_send_after_shutdown_raises_client_disconnected(
 
         connection.shutdown()
         await connection.app_finished()
+        assert send_failed.is_set()
+        assert connection.awaiting_close_reply
+
+
+async def test_shutdown_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that shutdown releases a send blocked on backpressure, while the peer reply is pending."""
+    accepted = asyncio.Event()
+    send_requested = asyncio.Event()
+    app_finished = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await send_requested.wait()
+        try:
+            await send({"type": "websocket.send", "text": "x"})
+        except OSError:
+            send_failed.set()
+        finally:
+            app_finished.set()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.pause_writing()
+        send_requested.set()
+        # Yield repeatedly so the app task reaches the blocking wait inside send().
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not app_finished.is_set()
+
+        connection.shutdown()
+        await asyncio.wait_for(app_finished.wait(), timeout=1)
         assert send_failed.is_set()
         assert connection.awaiting_close_reply
 

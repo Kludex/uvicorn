@@ -213,6 +213,8 @@ class WSProtocol(asyncio.Protocol):
             return
         self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
         self.disconnected = True
+        # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
+        self.writable.set()
         output = self.conn.send(wsproto.events.CloseConnection(code=1012))
         self.transport.write(output)
         self.close_sent = True

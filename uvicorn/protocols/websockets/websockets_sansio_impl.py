@@ -178,6 +178,8 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
             return
         self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
         self.disconnected = True
+        # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
+        self.writable.set()
         self.conn.send_close(1012)
         output = self.conn.data_to_send()
         self.transport.write(b"".join(output))
