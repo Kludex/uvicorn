@@ -847,6 +847,62 @@ async def test_shutdown_refuses_new_streams_and_closes_after_last_response():
     assert protocol.transport.is_closing()
 
 
+async def test_limit_connection_max_age():
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await release.wait()
+        response = Response("done", media_type="text/plain")
+        await response(scope, receive, send)
+
+    protocol = get_connected_protocol(app, limit_connection_max_age=0)
+    protocol.loop.run_later(with_delay=0)
+    client = H2Client()
+
+    first = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    # The client has not read the GOAWAY yet when it opens this stream.
+    second = client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+
+    goaways = [event for event in client.events(protocol.transport.buffer) if isinstance(event, zttp.GoAway)]
+    assert [(goaway.last_stream_id, goaway.error_code) for goaway in goaways] == [(2**31 - 1, 0)]
+    assert not protocol.transport.is_closing()
+
+    protocol.transport.clear_buffer()
+    release.set()
+    await protocol.loop.run_one()
+    await protocol.loop.run_one()
+    events = client.events(protocol.transport.buffer)
+    assert [event.status_code for event in events if isinstance(event, zttp.Response)] == [200, 200]
+    goaways = [event for event in events if isinstance(event, zttp.GoAway)]
+    assert [goaway.last_stream_id for goaway in goaways] == [second.stream_id]
+    assert first.stream_id != second.stream_id
+    assert protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age_not_reached():
+    app = Response("Hello, world", media_type="text/plain")
+    protocol = get_connected_protocol(app, limit_connection_max_age=3600)
+    client = H2Client()
+
+    client.request(b"GET", b"/")
+    protocol.data_received(client.data_to_send())
+    await protocol.loop.run_one()
+
+    events = client.events(protocol.transport.buffer)
+    assert not any(isinstance(event, zttp.GoAway) for event in events)
+    assert not protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age_timer_cancelled_on_disconnect():
+    app = Response("Hello, world", media_type="text/plain")
+    protocol = get_connected_protocol(app, limit_connection_max_age=3600)
+
+    protocol.connection_lost(None)
+    assert not protocol.loop._later
+
+
 async def test_goaway_closes_idle_connection():
     app = Response("Hello, world", media_type="text/plain")
     protocol = get_connected_protocol(app)
