@@ -87,6 +87,13 @@ def _parse_headers(ctx: click.Context, param: click.Parameter, value: tuple[str,
 )
 @click.option("--uds", type=str, default=None, help="Bind to a UNIX domain socket.")
 @click.option("--fd", type=int, default=None, help="Bind to socket from this file descriptor.")
+@click.option(
+    "--dual-stack",
+    is_flag=True,
+    default=False,
+    help="Allow IPv6 sockets to also accept IPv4 connections.",
+    show_default=True,
+)
 @click.option("--reload", is_flag=True, default=False, help="Enable auto-reload.")
 @click.option(
     "--reload-dir",
@@ -417,6 +424,7 @@ def main(
     port: int,
     uds: str,
     fd: int,
+    dual_stack: bool,
     loop: LoopFactoryType | str,
     http: HTTPProtocolType | str,
     http2: bool,
@@ -471,6 +479,7 @@ def main(
         port=port,
         uds=uds,
         fd=fd,
+        dual_stack=dual_stack,
         loop=loop,
         http=http,
         http2=http2,
@@ -576,6 +585,7 @@ def run(
     factory: bool = False,
     h11_max_incomplete_event_size: int | None = None,
     reset_contextvars: bool = False,
+    dual_stack: bool = False,
 ) -> None:
     if app_dir is not None:
         sys.path.insert(0, app_dir)
@@ -586,6 +596,7 @@ def run(
         port=port,
         uds=uds,
         fd=fd,
+        dual_stack=dual_stack,
         loop=loop,
         http=http,
         http2=http2,
