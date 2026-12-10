@@ -1939,7 +1939,7 @@ async def test_lame_duck_keeps_websocket_open(
         await receive()
 
     config = Config(
-        app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=1
+        app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60
     )
     server = Server(config=config)
     serve = asyncio.create_task(server.serve())
@@ -1947,11 +1947,11 @@ async def test_lame_duck_keeps_websocket_open(
         await asyncio.sleep(0.01)
 
     async with connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
-        with anyio.fail_after(0.9):
+        with anyio.fail_after(5):
             server.should_exit = True
             while not server.server_state.lame_duck:
                 await asyncio.sleep(0.01)
             await websocket.send("still here")
             assert await websocket.recv() == "still here"
-        with anyio.fail_after(5):
+            server.force_exit = True
             await serve

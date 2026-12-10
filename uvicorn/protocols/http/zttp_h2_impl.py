@@ -337,8 +337,10 @@ class ZttpH2Protocol(asyncio.Protocol):
 
     def retire(self, within: float) -> None:
         """
-        Called by the server when a lame duck begins: send GOAWAY at a random time within `within` seconds.
+        Called by the server when a lame duck begins: send GOAWAY on the next request, or at a random time within
+        `within` seconds.
         """
+        self.deadline = time.monotonic()
         self.retire_task = self.loop.call_later(random.uniform(0, within), self.go_away)
 
     def go_away(self) -> None:

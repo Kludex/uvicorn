@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import ssl
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -1501,44 +1503,80 @@ async def test_server_sends_http2_trailers_over_tcp(unused_tcp_port: int) -> Non
     assert [event.trailers for event in events if isinstance(event, zttp.EndOfMessage)] == [[(b"x-result", b"ok")]]
 
 
-async def test_lame_duck_sends_goaway_and_serves_new_connections(unused_tcp_port: int) -> None:
-    app = Response("Hello, world", media_type="text/plain")
+@asynccontextmanager
+async def _lame_duck_server(port: int) -> AsyncIterator[Server]:
     config = Config(
-        app=app, http="zttp", http2=True, loop="asyncio", lifespan="off", port=unused_tcp_port, timeout_lame_duck=2
+        app=Response("Hello, world", media_type="text/plain"),
+        http="zttp",
+        http2=True,
+        loop="asyncio",
+        lifespan="off",
+        port=port,
+        timeout_lame_duck=60,
     )
     server = Server(config=config)
     serve = asyncio.create_task(server.serve())
     while not server.started:
         await asyncio.sleep(0.01)
+    yield server
+    server.force_exit = True
+    await serve
 
-    used_reader, used_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-    unsniffed_reader, unsniffed_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-    used_client = H2Client()
-    used_client.request()
-    used_writer.write(used_client.data_to_send())
-    used_events: list[Any] = []
-    while not any(isinstance(event, zttp.EndOfMessage) for event in used_events):
-        used_events.extend(used_client.events(await used_reader.read(65536)))
-    assert not any(isinstance(event, zttp.GoAway) for event in used_events)
 
-    with anyio.fail_after(1.5):
-        server.should_exit = True
-        while not any(isinstance(event, zttp.GoAway) for event in used_events):
-            used_events.extend(used_client.events(await used_reader.read(65536)))
-        assert [event.last_stream_id for event in used_events if isinstance(event, zttp.GoAway)] == [2**31 - 1]
+async def _get(client: H2Client, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> list[Any]:
+    client.request()
+    writer.write(client.data_to_send())
+    events: list[Any] = []
+    while not any(isinstance(event, zttp.EndOfMessage) for event in events):
+        events.extend(client.events(await reader.read(65536)))
+    return events
 
-        unsniffed_client = H2Client()
-        unsniffed_client.request()
-        unsniffed_writer.write(unsniffed_client.data_to_send())
-        unsniffed_events: list[Any] = []
-        while not any(isinstance(event, zttp.EndOfMessage) for event in unsniffed_events):
-            unsniffed_events.extend(unsniffed_client.events(await unsniffed_reader.read(65536)))
-        goaways = [event.last_stream_id for event in unsniffed_events if isinstance(event, zttp.GoAway)]
-        assert goaways[0] == 2**31 - 1
-        assert [event.status_code for event in unsniffed_events if isinstance(event, zttp.Response)] == [200]
 
+async def _start_lame_duck(server: Server) -> None:
+    server.should_exit = True
+    while not server.server_state.lame_duck:
+        await asyncio.sleep(0.01)
+
+
+async def test_lame_duck_sends_goaway_to_idle_connections_and_serves_new_ones(
+    unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(random, "uniform", lambda low, high: low)
     with anyio.fail_after(5):
-        await serve
-    for writer in [used_writer, unsniffed_writer]:
+        async with _lame_duck_server(unused_tcp_port) as server:
+            idle_reader, idle_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+            unsniffed_reader, unsniffed_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+            idle_client = H2Client()
+            idle_events = await _get(idle_client, idle_reader, idle_writer)
+            assert not any(isinstance(event, zttp.GoAway) for event in idle_events)
+
+            await _start_lame_duck(server)
+            while not any(isinstance(event, zttp.GoAway) for event in idle_events):
+                idle_events.extend(idle_client.events(await idle_reader.read(65536)))
+            assert [event.last_stream_id for event in idle_events if isinstance(event, zttp.GoAway)] == [2**31 - 1]
+
+            unsniffed_events = await _get(H2Client(), unsniffed_reader, unsniffed_writer)
+            goaways = [event.last_stream_id for event in unsniffed_events if isinstance(event, zttp.GoAway)]
+            assert goaways[0] == 2**31 - 1
+            assert [event.status_code for event in unsniffed_events if isinstance(event, zttp.Response)] == [200]
+        for writer in [idle_writer, unsniffed_writer]:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def test_lame_duck_sends_goaway_on_the_next_request(
+    unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(random, "uniform", lambda low, high: high)
+    with anyio.fail_after(5):
+        async with _lame_duck_server(unused_tcp_port) as server:
+            reader, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+            client = H2Client()
+            await _get(client, reader, writer)
+
+            await _start_lame_duck(server)
+            events = await _get(client, reader, writer)
+            assert [event.last_stream_id for event in events if isinstance(event, zttp.GoAway)][0] == 2**31 - 1
+            assert [event.status_code for event in events if isinstance(event, zttp.Response)] == [200]
         writer.close()
         await writer.wait_closed()

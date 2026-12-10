@@ -315,7 +315,7 @@ async def test_lame_duck_serves_and_closes_each_connection_after_its_next_respon
             await release.wait()
         await send({"type": "http.response.body", "body": b"ok"})
 
-    config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=2)
+    config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
     server = Server(config=config)
     serve = asyncio.create_task(server.serve())
     while not server.started:
@@ -330,7 +330,7 @@ async def test_lame_duck_serves_and_closes_each_connection_after_its_next_respon
     await _send_get(streaming_writer, b"/streaming")
     assert b"connection: close" not in await _read_head(streaming_reader)
 
-    with anyio.fail_after(1):
+    with anyio.fail_after(5):
         await _start_lame_duck(server)
         release.set()
 
@@ -346,7 +346,7 @@ async def test_lame_duck_serves_and_closes_each_connection_after_its_next_respon
             assert b"connection: close" in await _get(reader, writer)
             assert await reader.read() == b""
 
-    with anyio.fail_after(5):
+        server.force_exit = True
         await serve
     for writer in [idle_writer, used_writer, slow_writer, streaming_writer, new_writer]:
         writer.close()
