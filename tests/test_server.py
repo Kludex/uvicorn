@@ -316,15 +316,18 @@ async def test_lame_duck_closes_idle_connection_after_its_next_response(
 async def test_lame_duck_closes_connection_after_in_flight_response(
     http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
 ):
+    received = asyncio.Event()
     release = asyncio.Event()
 
     async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        received.set()
         await release.wait()
         await ok_app(scope, receive, send)
 
     config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
     async with run_lame_duck_server(config) as server, _connect(unused_tcp_port) as (reader, writer):
         writer.write(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+        await received.wait()
         await start_lame_duck(server)
         release.set()
 
