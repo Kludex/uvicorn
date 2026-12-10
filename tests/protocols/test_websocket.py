@@ -4,6 +4,7 @@ import asyncio
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
 
+import anyio
 import httpx2
 import pytest
 import websockets.exceptions
@@ -31,7 +32,7 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
-from uvicorn.server import ServerState
+from uvicorn.server import Server, ServerState
 
 try:
     from uvicorn.protocols.websockets.wsproto_impl import WSProtocol as _WSProtocol
@@ -1923,3 +1924,34 @@ async def test_server_keepalive_disabled(
             protocol = list(server.server_state.connections)[0]
             assert isinstance(protocol, (_WSProtocol, WebSocketsSansIOProtocol))
             assert protocol.ping_timer is None
+
+
+async def test_lame_duck_keeps_websocket_open(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        assert scope["type"] == "websocket"
+        await receive()
+        await send({"type": "websocket.accept"})
+        message = await receive()
+        assert message["type"] == "websocket.receive"
+        await send({"type": "websocket.send", "text": message["text"] or ""})
+        await receive()
+
+    config = Config(
+        app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=1
+    )
+    server = Server(config=config)
+    serve = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    async with connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
+        with anyio.fail_after(0.9):
+            server.should_exit = True
+            while not server.server_state.lame_duck:
+                await asyncio.sleep(0.01)
+            await websocket.send("still here")
+            assert await websocket.recv() == "still here"
+        with anyio.fail_after(5):
+            await serve

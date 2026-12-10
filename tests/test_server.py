@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 
+import anyio
 import httpx2
 import pytest
 
@@ -276,3 +277,92 @@ async def test_reset_contextvars_asyncio(
     ) as extract_json_body:
         assert await extract_json_body(large_request) == {}
         assert await extract_json_body(SIMPLE_GET_REQUEST) == {}
+
+
+async def _send_get(writer: asyncio.StreamWriter, path: bytes = b"/") -> None:
+    writer.write(b"GET " + path + b" HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    await writer.drain()
+
+
+async def _read_head(reader: asyncio.StreamReader) -> bytes:
+    return (await reader.readuntil(b"\r\n\r\n")).lower()
+
+
+async def _get(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes:
+    await _send_get(writer)
+    head = await _read_head(reader)
+    assert await reader.readexactly(2) == b"ok"
+    return head
+
+
+async def _start_lame_duck(server: Server) -> None:
+    server.should_exit = True
+    while not server.server_state.lame_duck:
+        await asyncio.sleep(0.01)
+
+
+async def test_lame_duck_serves_and_closes_each_connection_after_its_next_response(
+    http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
+):
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        assert scope["type"] == "http"
+        if scope["path"] == "/slow":
+            await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        if scope["path"] == "/streaming":
+            await release.wait()
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=2)
+    server = Server(config=config)
+    serve = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    idle_reader, idle_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    used_reader, used_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    assert b"connection: close" not in await _get(used_reader, used_writer)
+    slow_reader, slow_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    await _send_get(slow_writer, b"/slow")
+    streaming_reader, streaming_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    await _send_get(streaming_writer, b"/streaming")
+    assert b"connection: close" not in await _read_head(streaming_reader)
+
+    with anyio.fail_after(1):
+        await _start_lame_duck(server)
+        release.set()
+
+        assert b"connection: close" in await _read_head(slow_reader)
+        assert await slow_reader.read() == b"ok"
+
+        assert await streaming_reader.readexactly(2) == b"ok"
+        assert b"connection: close" in await _get(streaming_reader, streaming_writer)
+        assert await streaming_reader.read() == b""
+
+        new_reader, new_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+        for reader, writer in [(idle_reader, idle_writer), (used_reader, used_writer), (new_reader, new_writer)]:
+            assert b"connection: close" in await _get(reader, writer)
+            assert await reader.read() == b""
+
+    with anyio.fail_after(5):
+        await serve
+    for writer in [idle_writer, used_writer, slow_writer, streaming_writer, new_writer]:
+        writer.close()
+        await writer.wait_closed()
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+
+
+async def test_force_exit_ends_lame_duck(unused_tcp_port: int):
+    config = Config(app=app, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    server = Server(config=config)
+    serve = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await _start_lame_duck(server)
+        server.force_exit = True
+        await serve

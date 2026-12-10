@@ -62,6 +62,7 @@ class ServerState:
         self.connections: set[Protocols] = set()
         self.tasks: set[asyncio.Task[None]] = set()
         self.default_headers: list[tuple[bytes, bytes]] = []
+        self.lame_duck = False
 
 
 class Server:
@@ -280,6 +281,15 @@ class Server:
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         logger.info("Shutting down")
+
+        if self.config.timeout_lame_duck > 0:
+            logger.info("Lame duck for %d seconds", self.config.timeout_lame_duck)
+            self.server_state.lame_duck = True
+            for connection in list(self.server_state.connections):
+                connection.retire(within=self.config.timeout_lame_duck / 2)
+            lame_duck_end = time.monotonic() + self.config.timeout_lame_duck
+            while time.monotonic() < lame_duck_end and not self.force_exit:
+                await asyncio.sleep(0.1)
 
         # Stop accepting new connections.
         for server in self.servers:

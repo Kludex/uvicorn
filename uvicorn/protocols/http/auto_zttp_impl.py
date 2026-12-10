@@ -62,6 +62,11 @@ class AutoZttpProtocol(asyncio.Protocol):
     def eof_received(self) -> None:
         pass
 
+    def retire(self, within: float) -> None:
+        """
+        The protocol it switches to reads the lame duck from the server state.
+        """
+
     def shutdown(self) -> None:
         self.transport.close()
 
