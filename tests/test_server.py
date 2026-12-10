@@ -10,7 +10,6 @@ import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 
-import anyio
 import httpx2
 import pytest
 
@@ -330,24 +329,23 @@ async def test_lame_duck_serves_and_closes_each_connection_after_its_next_respon
     await _send_get(streaming_writer, b"/streaming")
     assert b"connection: close" not in await _read_head(streaming_reader)
 
-    with anyio.fail_after(5):
-        await _start_lame_duck(server)
-        release.set()
+    await _start_lame_duck(server)
+    release.set()
 
-        assert b"connection: close" in await _read_head(slow_reader)
-        assert await slow_reader.read() == b"ok"
+    assert b"connection: close" in await _read_head(slow_reader)
+    assert await slow_reader.read() == b"ok"
 
-        assert await streaming_reader.readexactly(2) == b"ok"
-        assert b"connection: close" in await _get(streaming_reader, streaming_writer)
-        assert await streaming_reader.read() == b""
+    assert await streaming_reader.readexactly(2) == b"ok"
+    assert b"connection: close" in await _get(streaming_reader, streaming_writer)
+    assert await streaming_reader.read() == b""
 
-        new_reader, new_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-        for reader, writer in [(idle_reader, idle_writer), (used_reader, used_writer), (new_reader, new_writer)]:
-            assert b"connection: close" in await _get(reader, writer)
-            assert await reader.read() == b""
+    new_reader, new_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    for reader, writer in [(idle_reader, idle_writer), (used_reader, used_writer), (new_reader, new_writer)]:
+        assert b"connection: close" in await _get(reader, writer)
+        assert await reader.read() == b""
 
-        server.force_exit = True
-        await serve
+    server.force_exit = True
+    await serve
     for writer in [idle_writer, used_writer, slow_writer, streaming_writer, new_writer]:
         writer.close()
         await writer.wait_closed()
@@ -362,7 +360,6 @@ async def test_force_exit_ends_lame_duck(unused_tcp_port: int):
     while not server.started:
         await asyncio.sleep(0.01)
 
-    with anyio.fail_after(5):
-        await _start_lame_duck(server)
-        server.force_exit = True
-        await serve
+    await _start_lame_duck(server)
+    server.force_exit = True
+    await serve

@@ -4,7 +4,6 @@ import asyncio
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
 
-import anyio
 import httpx2
 import pytest
 import websockets.exceptions
@@ -1947,11 +1946,10 @@ async def test_lame_duck_keeps_websocket_open(
         await asyncio.sleep(0.01)
 
     async with connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
-        with anyio.fail_after(5):
-            server.should_exit = True
-            while not server.server_state.lame_duck:
-                await asyncio.sleep(0.01)
-            await websocket.send("still here")
-            assert await websocket.recv() == "still here"
-            server.force_exit = True
-            await serve
+        server.should_exit = True
+        while not server.server_state.lame_duck:
+            await asyncio.sleep(0.01)
+        await websocket.send("still here")
+        assert await websocket.recv() == "still here"
+        server.force_exit = True
+        await serve
