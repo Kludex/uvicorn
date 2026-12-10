@@ -16,7 +16,7 @@ from websockets.typing import Subprotocol
 from websockets.uri import parse_uri
 
 from tests.response import Response
-from tests.utils import run_server
+from tests.utils import run_lame_duck_server, run_server, start_lame_duck
 from uvicorn._types import (
     ASGIApplication,
     ASGIReceiveCallable,
@@ -31,7 +31,7 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
-from uvicorn.server import Server, ServerState
+from uvicorn.server import ServerState
 
 try:
     from uvicorn.protocols.websockets.wsproto_impl import WSProtocol as _WSProtocol
@@ -1928,28 +1928,20 @@ async def test_server_keepalive_disabled(
 async def test_lame_duck_keeps_websocket_open(
     ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
 ):
-    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
-        assert scope["type"] == "websocket"
-        await receive()
-        await send({"type": "websocket.accept"})
-        message = await receive()
-        assert message["type"] == "websocket.receive"
-        await send({"type": "websocket.send", "text": message["text"] or ""})
-        await receive()
+    class App(WebSocketResponse):
+        async def websocket_connect(self, message: WebSocketConnectEvent):
+            await self.send({"type": "websocket.accept"})
+
+        async def websocket_receive(self, message: WebSocketReceiveEvent):
+            _text = message.get("text")
+            assert _text is not None
+            await self.send({"type": "websocket.send", "text": _text})
 
     config = Config(
-        app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60
+        app=App, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60
     )
-    server = Server(config=config)
-    serve = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.01)
+    async with run_lame_duck_server(config) as server, connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
+        await start_lame_duck(server)
 
-    async with connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
-        server.should_exit = True
-        while not server.server_state.lame_duck:
-            await asyncio.sleep(0.01)
         await websocket.send("still here")
         assert await websocket.recv() == "still here"
-        server.force_exit = True
-        await serve

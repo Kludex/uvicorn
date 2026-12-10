@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import random
 import ssl
 import sys
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import anyio
@@ -14,13 +13,13 @@ import httpx2
 import pytest
 
 from tests.response import Response
-from tests.utils import run_server
+from tests.utils import run_lame_duck_server, run_server, start_lame_duck
 from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, HTTPScope, Scope
 from uvicorn.config import Config
 from uvicorn.lifespan.off import LifespanOff
 from uvicorn.lifespan.on import LifespanOn
 from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT
-from uvicorn.server import Server, ServerState
+from uvicorn.server import ServerState
 
 try:
     import zttp
@@ -1503,78 +1502,72 @@ async def test_server_sends_http2_trailers_over_tcp(unused_tcp_port: int) -> Non
     assert [event.trailers for event in events if isinstance(event, zttp.EndOfMessage)] == [[(b"x-result", b"ok")]]
 
 
-@asynccontextmanager
-async def _lame_duck_server(port: int) -> AsyncIterator[Server]:
-    config = Config(
-        app=Response("Hello, world", media_type="text/plain"),
-        http="zttp",
-        http2=True,
-        loop="asyncio",
-        lifespan="off",
-        port=port,
-        timeout_lame_duck=60,
-    )
-    server = Server(config=config)
-    serve = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.01)
-    yield server
-    server.force_exit = True
-    await serve
+GOAWAY_ALL_STREAMS = 2**31 - 1
+
+
+def _lame_duck_config(port: int) -> Config:
+    app = Response("Hello, world", media_type="text/plain")
+    return Config(app=app, http="zttp", http2=True, lifespan="off", port=port, timeout_lame_duck=60)
+
+
+async def _read_until(
+    client: H2Client, reader: asyncio.StreamReader, event_type: type[Any], events: list[Any] | None = None
+) -> list[Any]:
+    events = [] if events is None else events
+    while not any(isinstance(event, event_type) for event in events):
+        events.extend(client.events(await reader.read(65536)))
+    return events
 
 
 async def _get(client: H2Client, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> list[Any]:
     client.request()
     writer.write(client.data_to_send())
-    events: list[Any] = []
-    while not any(isinstance(event, zttp.EndOfMessage) for event in events):
-        events.extend(client.events(await reader.read(65536)))
-    return events
+    return await _read_until(client, reader, zttp.EndOfMessage)
 
 
-async def _start_lame_duck(server: Server) -> None:
-    server.should_exit = True
-    while not server.server_state.lame_duck:
-        await asyncio.sleep(0.01)
+def _goaways(events: list[Any]) -> list[int]:
+    return [event.last_stream_id for event in events if isinstance(event, zttp.GoAway)]
 
 
-async def test_lame_duck_sends_goaway_to_idle_connections_and_serves_new_ones(
-    unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(random, "uniform", lambda low, high: low)
-    async with _lame_duck_server(unused_tcp_port) as server:
-        idle_reader, idle_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-        unsniffed_reader, unsniffed_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-        idle_client = H2Client()
-        idle_events = await _get(idle_client, idle_reader, idle_writer)
-        assert not any(isinstance(event, zttp.GoAway) for event in idle_events)
+async def test_lame_duck_sends_goaway_to_idle_connections(unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("uvicorn.protocols.http.zttp_h2_impl.random", SimpleNamespace(uniform=lambda low, high: low))
+    async with run_lame_duck_server(_lame_duck_config(unused_tcp_port)) as server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+        client = H2Client()
+        events = await _get(client, reader, writer)
+        assert _goaways(events) == []
 
-        await _start_lame_duck(server)
-        while not any(isinstance(event, zttp.GoAway) for event in idle_events):
-            idle_events.extend(idle_client.events(await idle_reader.read(65536)))
-        assert [event.last_stream_id for event in idle_events if isinstance(event, zttp.GoAway)] == [2**31 - 1]
+        await start_lame_duck(server)
 
-        unsniffed_events = await _get(H2Client(), unsniffed_reader, unsniffed_writer)
-        goaways = [event.last_stream_id for event in unsniffed_events if isinstance(event, zttp.GoAway)]
-        assert goaways[0] == 2**31 - 1
-        assert [event.status_code for event in unsniffed_events if isinstance(event, zttp.Response)] == [200]
-    for writer in [idle_writer, unsniffed_writer]:
-        writer.close()
-        await writer.wait_closed()
+        assert _goaways(await _read_until(client, reader, zttp.GoAway, events))[0] == GOAWAY_ALL_STREAMS
+    writer.close()
+    await writer.wait_closed()
 
 
-async def test_lame_duck_sends_goaway_on_the_next_request(
-    unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(random, "uniform", lambda low, high: high)
-    async with _lame_duck_server(unused_tcp_port) as server:
+async def test_lame_duck_sends_goaway_on_the_next_request(unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("uvicorn.protocols.http.zttp_h2_impl.random", SimpleNamespace(uniform=lambda low, high: high))
+    async with run_lame_duck_server(_lame_duck_config(unused_tcp_port)) as server:
         reader, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
         client = H2Client()
         await _get(client, reader, writer)
 
-        await _start_lame_duck(server)
+        await start_lame_duck(server)
+
         events = await _get(client, reader, writer)
-        assert [event.last_stream_id for event in events if isinstance(event, zttp.GoAway)][0] == 2**31 - 1
+        assert _goaways(events)[0] == GOAWAY_ALL_STREAMS
+        assert [event.status_code for event in events if isinstance(event, zttp.Response)] == [200]
+    writer.close()
+    await writer.wait_closed()
+
+
+async def test_lame_duck_serves_connection_that_had_not_started_http2(unused_tcp_port: int):
+    async with run_lame_duck_server(_lame_duck_config(unused_tcp_port)) as server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+
+        await start_lame_duck(server)
+
+        events = await _get(H2Client(), reader, writer)
+        assert _goaways(events)[0] == GOAWAY_ALL_STREAMS
         assert [event.status_code for event in events if isinstance(event, zttp.Response)] == [200]
     writer.close()
     await writer.wait_closed()

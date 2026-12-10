@@ -25,6 +25,25 @@ async def run_server(config: Config, sockets: list[socket] | None = None) -> Asy
         task.cancel()
 
 
+@asynccontextmanager
+async def run_lame_duck_server(config: Config) -> AsyncIterator[Server]:
+    server = Server(config=config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    try:
+        yield server
+    finally:
+        server.should_exit = server.force_exit = True
+        await task
+
+
+async def start_lame_duck(server: Server) -> None:
+    server.should_exit = True
+    while not server.server_state.lame_duck:
+        await asyncio.sleep(0.01)
+
+
 @contextmanager
 def assert_signal(sig: signal.Signals):
     """Check that a signal was received and handled in a block"""
