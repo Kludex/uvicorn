@@ -68,8 +68,6 @@ class ZttpH2Protocol(asyncio.Protocol):
         if config.limit_connection_max_age is not None:
             # Up to 10% early, so connections opened together do not all reconnect together.
             self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
-        if server_state.lame_duck:
-            self.deadline = time.monotonic()
 
         # Shared server state
         self.server_state = server_state
@@ -94,6 +92,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)

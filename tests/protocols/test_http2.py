@@ -1515,7 +1515,9 @@ async def _read_until(
 ) -> list[Any]:
     events = [] if events is None else events
     while not any(isinstance(event, event_type) for event in events):
-        events.extend(client.events(await reader.read(65536)))
+        data = await reader.read(65536)
+        assert data, f"connection closed before {event_type.__name__}"
+        events.extend(client.events(data))
     return events
 
 

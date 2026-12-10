@@ -250,6 +250,20 @@ class Server:
             should_exit = await self.on_tick(counter)
 
     async def on_tick(self, counter: int) -> bool:
+        await self._update_once_per_second(counter)
+
+        # Determine if we should exit.
+        if self.should_exit:
+            return True
+
+        max_requests = self.limit_max_requests
+        if max_requests is not None and self.server_state.total_requests >= max_requests:
+            logger.info("Maximum request limit of %d exceeded. Terminating process.", max_requests)
+            return True
+
+        return False
+
+    async def _update_once_per_second(self, counter: int) -> None:
         # Update the default headers, once per second.
         if counter % 10 == 0:
             current_time = time.time()
@@ -268,17 +282,6 @@ class Server:
                     self.last_notified = current_time
                     await self.config.callback_notify()
 
-        # Determine if we should exit.
-        if self.should_exit:
-            return True
-
-        max_requests = self.limit_max_requests
-        if max_requests is not None and self.server_state.total_requests >= max_requests:
-            logger.info("Maximum request limit of %d exceeded. Terminating process.", max_requests)
-            return True
-
-        return False
-
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         logger.info("Shutting down")
 
@@ -287,8 +290,12 @@ class Server:
             self.server_state.lame_duck = True
             for connection in list(self.server_state.connections):
                 connection.retire(within=self.config.timeout_lame_duck / 2)
+            # Keep the `Date` header and the worker heartbeat current while requests are still served.
             lame_duck_end = time.monotonic() + self.config.timeout_lame_duck
+            counter = 0
             while time.monotonic() < lame_duck_end and not self.force_exit:
+                await self._update_once_per_second(counter)
+                counter += 1
                 await asyncio.sleep(0.1)
 
         # Stop accepting new connections.

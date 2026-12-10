@@ -366,6 +366,26 @@ async def test_lame_duck_accepts_new_connections_for_one_request(
             assert await reader.read() == b""
 
 
+async def test_lame_duck_keeps_notifying_the_worker(unused_tcp_port: int):
+    notified = asyncio.Event()
+
+    async def notify() -> None:
+        notified.set()
+
+    config = Config(
+        app=ok_app,
+        lifespan="off",
+        port=unused_tcp_port,
+        timeout_lame_duck=60,
+        callback_notify=notify,
+        timeout_notify=0,
+    )
+    async with run_lame_duck_server(config) as server:
+        await start_lame_duck(server)
+        notified.clear()
+        await notified.wait()
+
+
 async def test_force_exit_skips_the_rest_of_the_lame_duck(unused_tcp_port: int):
     config = Config(app=ok_app, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
     async with run_lame_duck_server(config) as server:
