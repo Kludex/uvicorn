@@ -135,13 +135,15 @@ Uvicorn handles process shutdown gracefully, ensuring that connections are prope
 
 ### Lame duck
 
+A load balancer takes a few seconds to notice that a server is stopping. Requests it sends in that time to a server that has stopped listening fail. Clients that hold keep-alive connections also keep sending requests on them until the server closes them.
+
+With `--timeout-lame-duck`, a shutdown starts with a lame duck period of that many seconds:
+
 ```shell
 uvicorn main:app --timeout-lame-duck 5 --timeout-graceful-shutdown 10
 ```
 
-A load balancer takes a few seconds to notice that a server is stopping. Requests it sends in that time to a server that has stopped listening fail. Clients that hold keep-alive connections also keep sending requests on them until the server closes them.
-
-With `--timeout-lame-duck`, a shutdown starts with a lame duck period of that many seconds. Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:
+During the lame duck, Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:
 
 * On HTTP/1.1, the next response on each connection carries `Connection: close`, and the connection closes once it is sent. A connection opened during the lame duck serves one request.
 * On HTTP/2, Uvicorn sends `GOAWAY` to each connection at a random time in the first half of the period, so clients do not all reconnect together. It still serves the streams the client opened before reading it.

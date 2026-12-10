@@ -1511,33 +1511,34 @@ async def test_lame_duck_sends_goaway_and_serves_new_connections(unused_tcp_port
     while not server.started:
         await asyncio.sleep(0.01)
 
-    used = await anyio.connect_tcp("127.0.0.1", unused_tcp_port)
+    used_reader, used_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    unsniffed_reader, unsniffed_writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
     used_client = H2Client()
     used_client.request()
-    await used.send(used_client.data_to_send())
-    events: list[Any] = []
-    while not any(isinstance(event, zttp.EndOfMessage) for event in events):
-        events.extend(used_client.events(await used.receive()))
-    assert not any(isinstance(event, zttp.GoAway) for event in events)
-    unsniffed = await anyio.connect_tcp("127.0.0.1", unused_tcp_port)
+    used_writer.write(used_client.data_to_send())
+    used_events: list[Any] = []
+    while not any(isinstance(event, zttp.EndOfMessage) for event in used_events):
+        used_events.extend(used_client.events(await used_reader.read(65536)))
+    assert not any(isinstance(event, zttp.GoAway) for event in used_events)
 
     with anyio.fail_after(1.5):
         server.should_exit = True
-        events = []
-        while not any(isinstance(event, zttp.GoAway) for event in events):
-            events.extend(used_client.events(await used.receive()))
-        assert [event.last_stream_id for event in events if isinstance(event, zttp.GoAway)] == [2**31 - 1]
+        while not any(isinstance(event, zttp.GoAway) for event in used_events):
+            used_events.extend(used_client.events(await used_reader.read(65536)))
+        assert [event.last_stream_id for event in used_events if isinstance(event, zttp.GoAway)] == [2**31 - 1]
 
         unsniffed_client = H2Client()
         unsniffed_client.request()
-        await unsniffed.send(unsniffed_client.data_to_send())
-        events = []
-        while not any(isinstance(event, zttp.EndOfMessage) for event in events):
-            events.extend(unsniffed_client.events(await unsniffed.receive()))
-        assert [event.last_stream_id for event in events if isinstance(event, zttp.GoAway)][0] == 2**31 - 1
-        assert [event.status_code for event in events if isinstance(event, zttp.Response)] == [200]
+        unsniffed_writer.write(unsniffed_client.data_to_send())
+        unsniffed_events: list[Any] = []
+        while not any(isinstance(event, zttp.EndOfMessage) for event in unsniffed_events):
+            unsniffed_events.extend(unsniffed_client.events(await unsniffed_reader.read(65536)))
+        goaways = [event.last_stream_id for event in unsniffed_events if isinstance(event, zttp.GoAway)]
+        assert goaways[0] == 2**31 - 1
+        assert [event.status_code for event in unsniffed_events if isinstance(event, zttp.Response)] == [200]
 
     with anyio.fail_after(5):
         await serve
-    await used.aclose()
-    await unsniffed.aclose()
+    for writer in [used_writer, unsniffed_writer]:
+        writer.close()
+        await writer.wait_closed()
