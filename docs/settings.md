@@ -153,4 +153,4 @@ For advanced TLS scenarios that the flags above don't cover (e.g., mutual TLS, c
 
 * `--timeout-keep-alive <int>` - Close Keep-Alive connections if no new data is received within this timeout (in seconds). **Default:** *5*.
 * `--timeout-graceful-shutdown <int>` - Maximum number of seconds to wait for graceful shutdown. After this timeout, the server will start terminating requests.
-* `--timeout-lame-duck <int>` - Number of seconds to keep accepting connections at shutdown, before the graceful shutdown starts. Each connection closes after its next response. See [Lame duck](server-behavior.md#lame-duck). **Default:** *0*.
+* `--timeout-lame-duck <int>` - Number of seconds to keep accepting connections at shutdown, before the graceful shutdown starts. Meanwhile, HTTP/1.1 connections close after their next response, and HTTP/2 connections get `GOAWAY`. See [Lame duck](server-behavior.md#lame-duck). **Default:** *0*.
