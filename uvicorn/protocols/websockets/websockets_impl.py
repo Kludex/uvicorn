@@ -149,6 +149,11 @@ class WebSocketProtocol(WebSocketServerProtocol):
         if exc is None:
             self.transport.close()
 
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins. A WebSocket has no way to ask the client to reconnect.
+        """
+
     def shutdown(self) -> None:
         self.ws_server.closing = True
         if self.handshake_completed_event.is_set():

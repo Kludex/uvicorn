@@ -168,6 +168,11 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         """
         self.writable.set()  # pragma: full coverage
 
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins. A WebSocket has no way to ask the client to reconnect.
+        """
+
     def shutdown(self) -> None:
         self.stop_keepalive()
         if self.close_sent:

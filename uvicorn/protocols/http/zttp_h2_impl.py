@@ -63,6 +63,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.retire_task: asyncio.TimerHandle | None = None
         self.deadline = math.inf
         if config.limit_connection_max_age is not None:
             # Up to 10% early, so connections opened together do not all reconnect together.
@@ -91,6 +92,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -107,6 +110,8 @@ class ZttpH2Protocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.connections.discard(self)
+        if self.retire_task is not None:
+            self.retire_task.cancel()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -222,10 +227,8 @@ class ZttpH2Protocol(asyncio.Protocol):
             "extensions": {"http.response.early_hint": {}, "http.response.trailers": {}},
         }
 
-        if not self.draining and time.monotonic() >= self.deadline:
-            # Ask the client to move to a new connection. Streams it opens before it reads this are still served.
-            self.draining = True
-            self.conn.close(0, 2**31 - 1)
+        if time.monotonic() >= self.deadline:
+            self.go_away()
 
         # Refuse new streams once a shutdown began, and handle 503 responses
         # when 'limit_concurrency' is exceeded.
@@ -332,6 +335,23 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.flush()
         self.transport.close()
 
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: send GOAWAY on the next request, or at a random time within
+        `within` seconds.
+        """
+        self.deadline = time.monotonic()
+        self.retire_task = self.loop.call_later(random.uniform(0, within), self.go_away)
+
+    def go_away(self) -> None:
+        """
+        Ask the client to move to a new connection. Streams it opens before it reads this are still served.
+        """
+        if not self.draining:
+            self.draining = True
+            self.conn.close(0, 2**31 - 1)
+            self.flush()
+
     def shutdown(self) -> None:
         """
         Called by the server to commence a graceful shutdown.
@@ -339,6 +359,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         Closes immediately when idle; otherwise new streams are refused with
         503 and the connection closes once the last response is fully sent.
         """
+        if self.retire_task is not None:
+            self.retire_task.cancel()
         self.shutdown_requested = True
         self.handle_idle()
 
