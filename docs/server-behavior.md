@@ -146,7 +146,7 @@ uvicorn main:app --timeout-lame-duck 5 --timeout-graceful-shutdown 10
 During the lame duck, Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:
 
 * On HTTP/1.1, the next response on each connection carries `Connection: close`, and the connection closes once it is sent. A response that already started when the lame duck began completes as usual, and the response after it closes the connection. A connection opened during the lame duck serves one request.
-* On HTTP/2, Uvicorn sends `GOAWAY` to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if it stays idle, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.
+* On HTTP/2, Uvicorn sends `GOAWAY` to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if no request arrives first, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.
 * A WebSocket stays open until the graceful shutdown closes it.
 
 After the lame duck, Uvicorn stops listening and the graceful shutdown runs as usual, bounded by `--timeout-graceful-shutdown`. A second `Ctrl+C` ends the lame duck at once.
