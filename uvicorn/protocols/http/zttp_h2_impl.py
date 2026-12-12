@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import sys
+import math
+import random
+import time
 from collections.abc import Callable, Generator
 from typing import Any, ClassVar, Literal
 from urllib.parse import unquote
@@ -61,6 +63,11 @@ class ZttpH2Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.retire_task: asyncio.TimerHandle | None = None
+        self.deadline = math.inf
+        if config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
 
         # Shared server state
         self.server_state = server_state
@@ -74,6 +81,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.client: tuple[str, int] | None = None
         self.scheme: Literal["http", "https"] | None = None
         self.shutdown_requested = False
+        self.draining = False
+        self.handling_events = False
 
         # Per-stream state, keyed by HTTP/2 stream id
         self.cycles: dict[int, RequestResponseCycle] = {}
@@ -83,6 +92,8 @@ class ZttpH2Protocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -99,6 +110,8 @@ class ZttpH2Protocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.connections.discard(self)
+        if self.retire_task is not None:
+            self.retire_task.cancel()
 
         if self.logger.level <= TRACE_LOG_LEVEL:
             prefix = "%s:%d - " % self.client if self.client else ""
@@ -125,6 +138,7 @@ class ZttpH2Protocol(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         self._unset_keepalive_if_required()
 
+        self.handling_events = True
         try:
             self.conn.receive_data(data)
             self.handle_events()
@@ -134,16 +148,12 @@ class ZttpH2Protocol(asyncio.Protocol):
             self.flush()
             self.transport.close()
             return
+        finally:
+            self.handling_events = False
 
         self.flush()
-
-        # Frames that carry no stream-level event (SETTINGS, PING,
-        # WINDOW_UPDATE) cancelled the keep-alive timer above but never re-arm
-        # it, so re-arm now if the connection is idle.
-        if not self.cycles and self.timeout_keep_alive_task is None and not self.transport.is_closing():
-            self.timeout_keep_alive_task = self.loop.call_later(
-                self.timeout_keep_alive, self.timeout_keep_alive_handler
-            )
+        # WINDOW_UPDATE may have drained the queue.
+        self.handle_idle()
 
     def flush(self) -> None:
         """Write out bytes zttp queued outside a cycle's send path - the
@@ -184,13 +194,14 @@ class ZttpH2Protocol(asyncio.Protocol):
                 self.handle_rst_stream(event)
             elif isinstance(event, zttp.GoAway):
                 self.shutdown_requested = True
-                if not self.cycles:
-                    self._close_connection()
             # Settings, Ping and WindowUpdate need no action here: zttp tracks
             # the send windows internally, and `flush` writes whatever bytes
             # the new credit released.
 
     def handle_request(self, event: zttp.Request) -> None:
+        if not event.target.isascii():
+            self.conn.stream(event.stream_id).reset(0x1)  # PROTOCOL_ERROR, RFC 9113 §8.1.1
+            return
         headers = (
             event.headers.to_list(lowercase_names=True)
             if isinstance(event.headers, zttp.HeaderBlock)
@@ -213,7 +224,11 @@ class ZttpH2Protocol(asyncio.Protocol):
             "query_string": event.query,
             "headers": headers,
             "state": self.app_state.copy(),
+            "extensions": {"http.response.early_hint": {}, "http.response.trailers": {}},
         }
+
+        if time.monotonic() >= self.deadline:
+            self.go_away()
 
         # Refuse new streams once a shutdown began, and handle 503 responses
         # when 'limit_concurrency' is exceeded.
@@ -243,15 +258,16 @@ class ZttpH2Protocol(asyncio.Protocol):
             resume_reading=self.resume_reading_if_idle,
         )
         self.cycles[event.stream_id] = cycle
+        if event.end_stream:
+            cycle.more_body = False
+            cycle.message_event.set()
 
         if self.config.reset_contextvars:
-            if sys.version_info >= (3, 11):  # pragma: py-lt-311
-                task = self.loop.create_task(cycle.run_asgi(app), context=contextvars.Context())
-            else:  # pragma: py-gte-311
-                task = contextvars.Context().run(self.loop.create_task, cycle.run_asgi(app))
+            task = self.loop.create_task(cycle.run_asgi(app), context=contextvars.Context())
         else:
             task = self.loop.create_task(cycle.run_asgi(app))
         task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(self.on_app_done)
         self.tasks.add(task)
 
     def handle_rst_stream(self, event: zttp.RstStream) -> None:
@@ -261,6 +277,10 @@ class ZttpH2Protocol(asyncio.Protocol):
         if not cycle.response_complete:
             cycle.disconnected = True
             cycle.message_event.set()
+            # Wake the sends parked in `drain`; streams still open park again.
+            if self.flow.write_paused:
+                self.flow.resume_writing()
+                self.flow.pause_writing()
         self.on_stream_closed()
 
     def resume_reading_if_idle(self) -> None:
@@ -273,9 +293,13 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.flow.resume_reading()
 
     def on_response_complete(self, stream_id: int) -> None:
+        if self.cycles.pop(stream_id, None) is not None:
+            self.on_stream_closed()
+
+    def on_app_done(self, task: asyncio.Task[None]) -> None:
         self.server_state.total_requests += 1
-        self.cycles.pop(stream_id, None)
-        self.on_stream_closed()
+        # Resetting a stream after its response completed drops zttp's queued bytes.
+        self.handle_idle()
 
     def on_stream_closed(self) -> None:
         if self.transport.is_closing():
@@ -286,45 +310,71 @@ class ZttpH2Protocol(asyncio.Protocol):
         self.resume_reading_if_idle()
 
         self._unset_keepalive_if_required()
+        self.handle_idle()
 
-        if not self.cycles:
-            if self.shutdown_requested:
-                self._close_connection()
-                return
+    def handle_idle(self) -> None:
+        """Close a drained connection that is shutting down, or arm the keep-alive timer.
+
+        Keep-alive also runs while response bytes wait for flow-control credit, during
+        shutdown too, so a peer that stops granting credit is closed once it has been
+        silent that long.
+        """
+        # With an eager task factory an app can finish mid-batch, before a later frame opens a stream or queues a reply.
+        if self.handling_events or self.cycles or self.transport.is_closing():
+            return
+        if (self.shutdown_requested or self.draining) and not self.conn.has_pending_send():
+            self._close_connection()
+        elif self.timeout_keep_alive_task is None:
             self.timeout_keep_alive_task = self.loop.call_later(
                 self.timeout_keep_alive, self.timeout_keep_alive_handler
             )
 
     def _close_connection(self) -> None:
         """Send GOAWAY and close the transport."""
-        if self.transport.is_closing():
-            return
         self.conn.close()
         self.flush()
         self.transport.close()
+
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: send GOAWAY on the next request, or at a random time within
+        `within` seconds.
+        """
+        self.deadline = time.monotonic()
+        self.retire_task = self.loop.call_later(random.uniform(0, within), self.go_away)
+
+    def go_away(self) -> None:
+        """
+        Ask the client to move to a new connection. Streams it opens before it reads this are still served.
+        """
+        if not self.draining:
+            self.draining = True
+            self.conn.close(0, 2**31 - 1)
+            self.flush()
 
     def shutdown(self) -> None:
         """
         Called by the server to commence a graceful shutdown.
 
         Closes immediately when idle; otherwise new streams are refused with
-        503 and the connection closes once the last in-flight stream finishes.
+        503 and the connection closes once the last response is fully sent.
         """
+        if self.retire_task is not None:
+            self.retire_task.cancel()
         self.shutdown_requested = True
-        if not self.cycles:
-            self._close_connection()
+        self.handle_idle()
 
     def pause_writing(self) -> None:
         """
         Called by the transport when the write buffer exceeds the high water mark.
         """
-        self.flow.pause_writing()  # pragma: no cover
+        self.flow.pause_writing()
 
     def resume_writing(self) -> None:
         """
         Called by the transport when the write buffer drops below the low water mark.
         """
-        self.flow.resume_writing()  # pragma: no cover
+        self.flow.resume_writing()
 
     def timeout_keep_alive_handler(self) -> None:
         """
@@ -373,6 +423,9 @@ class RequestResponseCycle:
         # Response state
         self.response_started = False
         self.response_complete = False
+        self.body_complete = False
+        self.trailers_expected = False
+        self.trailers: list[tuple[bytes, bytes]] = []
         self.bodyless = False
         self.expected_content_length: int | None = None
 
@@ -430,18 +483,28 @@ class RequestResponseCycle:
 
     # ASGI interface
     async def send(self, message: ASGISendEvent) -> None:
-        if self.flow.write_paused and not self.disconnected:
-            await self.flow.drain()  # pragma: no cover
+        while self.flow.write_paused and not self.disconnected:
+            await self.flow.drain()
 
         if self.disconnected:
+            return
+
+        if message["type"] == "http.response.early_hint" and not self.response_started:
+            hint_headers = [(b"link", link) for link in message["links"]]
+            self.stream.send_informational(103, hint_headers)
+            self.transport.write(self.conn.data_to_send())
             return
 
         if not self.response_started:
             # Sending response status line and headers
             if message["type"] != "http.response.start":
-                raise RuntimeError(f"Expected ASGI message 'http.response.start', but got '{message['type']}'.")
+                raise RuntimeError(
+                    "Expected ASGI message 'http.response.start' or 'http.response.early_hint', "
+                    f"but got '{message['type']}'."
+                )
 
             self.response_started = True
+            self.trailers_expected = message.get("trailers", False)
 
             status = message["status"]
             headers: list[tuple[bytes, bytes]] = []
@@ -473,7 +536,7 @@ class RequestResponseCycle:
             self.stream.send_response(status, headers)
             self.transport.write(self.conn.data_to_send())
 
-        elif not self.response_complete:
+        elif not self.body_complete:
             # Sending response body
             if message["type"] != "http.response.body":
                 raise RuntimeError(f"Expected ASGI message 'http.response.body', but got '{message['type']}'.")
@@ -496,16 +559,40 @@ class RequestResponseCycle:
             if not more_body:
                 if self.expected_content_length not in (None, 0):
                     raise RuntimeError("Response content shorter than Content-Length")
+                self.body_complete = True
+                if not self.trailers_expected:
+                    self.stream.end_message()
+                    self.response_complete = True
+
+        elif not self.response_complete:
+            if message["type"] != "http.response.trailers":
+                raise RuntimeError(f"Expected ASGI message 'http.response.trailers', but got '{message['type']}'.")
+
+            send_trailers = any(
+                name == b"te" and value.lower().strip() == b"trailers" for name, value in self.scope["headers"]
+            )
+            for name, value in message["headers"]:
+                name = name.lower()
+                if name.startswith(b":"):
+                    raise RuntimeError("Pseudo headers are not allowed in HTTP response trailers")
+                if name in FORBIDDEN_HEADERS or name == b"te":
+                    continue
+                if send_trailers:
+                    self.trailers.append((name, value))
+
+            if not message.get("more_trailers", False):
+                self.stream.end_message(self.trailers or None)
                 self.response_complete = True
-                self.message_event.set()
-                self.stream.end_message()
-                self.transport.write(self.conn.data_to_send())
-                self.on_response(self.stream.stream_id)
-                self.on_response = lambda stream_id: None
 
         else:
             # Response already sent
             raise RuntimeError(f"Unexpected ASGI message '{message['type']}' sent, after response already completed.")
+
+        if self.response_complete:
+            self.message_event.set()
+            self.transport.write(self.conn.data_to_send())
+            self.on_response(self.stream.stream_id)
+            self.on_response = lambda stream_id: None
 
     async def receive(self) -> ASGIReceiveEvent:
         if not self.disconnected and not self.response_complete:

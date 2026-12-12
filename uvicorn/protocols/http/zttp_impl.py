@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import sys
+import math
+import random
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -21,7 +23,7 @@ from uvicorn._types import (
 )
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
-from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
+from uvicorn.protocols.http.flow_control import CLOSE_HEADER, HIGH_WATER_LIMIT, FlowControl, service_unavailable
 from uvicorn.protocols.utils import (
     ClientDisconnected,
     get_client_addr,
@@ -60,6 +62,10 @@ class ZttpProtocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = math.inf
+        if config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
 
         # Shared server state
         self.server_state = server_state
@@ -83,6 +89,8 @@ class ZttpProtocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -154,6 +162,9 @@ class ZttpProtocol(asyncio.Protocol):
             if isinstance(event, zttp.Request):
                 # Pipelined HTTP requests and WebSocket upgrades may be processed after the keep-alive timer is armed.
                 self._unset_keepalive_if_required()
+                if not event.target.isascii():
+                    self.handle_remote_protocol_error()
+                    return
 
                 assert isinstance(event.headers, zttp.HeaderBlock)
                 self.headers = event.headers.to_list(lowercase_names=True)
@@ -204,14 +215,12 @@ class ZttpProtocol(asyncio.Protocol):
                     expect_100_continue=event.expect_continue,
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = time.monotonic() < self.deadline
                 if event.end_stream:
                     self.cycle.more_body = False
                     self.cycle.message_event.set()
                 if self.config.reset_contextvars:
-                    if sys.version_info >= (3, 11):  # pragma: py-lt-311
-                        task = self.loop.create_task(self.cycle.run_asgi(app), context=contextvars.Context())
-                    else:  # pragma: py-gte-311
-                        task = contextvars.Context().run(self.loop.create_task, self.cycle.run_asgi(app))
+                    task = self.loop.create_task(self.cycle.run_asgi(app), context=contextvars.Context())
                 else:
                     task = self.loop.create_task(self.cycle.run_asgi(app))
                 task.add_done_callback(self.tasks.discard)
@@ -254,8 +263,8 @@ class ZttpProtocol(asyncio.Protocol):
             app_state=self.app_state,
         )
         protocol.connection_made(self.transport)
-        protocol.data_received(bytes(output))
         self.transport.set_protocol(protocol)
+        protocol.data_received(bytes(output))
 
     def send_400_response(self, msg: str) -> None:
         body = msg.encode("ascii")
@@ -293,6 +302,14 @@ class ZttpProtocol(asyncio.Protocol):
                 self.handle_events(self.conn.next_event())
             except zttp.RemoteProtocolError:  # pragma: no cover
                 self.handle_remote_protocol_error()
+
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: the next response closes the connection.
+        """
+        self.deadline = time.monotonic()
+        if self.cycle is not None and not self.cycle.response_started:
+            self.cycle.keep_alive = False
 
     def shutdown(self) -> None:
         """
@@ -449,9 +466,12 @@ class RequestResponseCycle:
 
             has_content_length = False
             has_transfer_encoding = False
+            has_connection_close = False
             for name, value in headers:
                 name = name.lower()
-                if name == b"content-length":
+                if name == b"connection":
+                    has_connection_close |= b"close" in [token.lower().strip() for token in value.split(b",")]
+                elif name == b"content-length":
                     has_content_length = True
                     self.expected_content_length = int(value.decode())
                 elif name == b"transfer-encoding":
@@ -467,6 +487,9 @@ class RequestResponseCycle:
                 headers = [(name, value) for name, value in headers if name.lower() != b"content-length"]
                 has_content_length = False
                 self.expected_content_length = 0
+
+            if not self.keep_alive and not has_connection_close:
+                headers = headers + [CLOSE_HEADER]
 
             # zttp refuses to frame the body unless the response declares
             # Content-Length or Transfer-Encoding, so add chunked encoding

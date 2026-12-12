@@ -171,15 +171,14 @@ def resolve_reload_patterns(patterns_list: list[str], directories_list: list[str
     directories = list(map(lambda x: x.resolve(), directories))
     directories = list({reload_path for reload_path in directories if is_dir(reload_path)})
 
-    children = []
-    for j in range(len(directories)):
-        for k in range(j + 1, len(directories)):  # pragma: full coverage
-            if directories[j] in directories[k].parents:
-                children.append(directories[k])
-            elif directories[k] in directories[j].parents:
-                children.append(directories[j])
+    # Drop directories nested inside another one. Visiting shallower paths first means a set lookup
+    # of each ancestor is enough, instead of comparing every pair of directories.
+    kept: set[Path] = set()
+    for directory in sorted(directories, key=lambda path: len(path.parts)):
+        if not any(parent in kept for parent in directory.parents):
+            kept.add(directory)
 
-    directories = list(set(directories).difference(set(children)))
+    directories = list(kept)
 
     return list(set(patterns)), directories
 
@@ -230,10 +229,12 @@ class Config:
         limit_concurrency: int | None = None,
         limit_max_requests: int | None = None,
         limit_max_requests_jitter: int = 0,
+        limit_connection_max_age: int | None = None,
         backlog: int = 2048,
         timeout_keep_alive: int = 5,
         timeout_notify: int = 30,
         timeout_graceful_shutdown: int | None = None,
+        timeout_lame_duck: int = 0,
         timeout_worker_healthcheck: int = 5,
         callback_notify: Callable[..., Awaitable[None]] | None = None,
         ssl_keyfile: str | os.PathLike[str] | None = None,
@@ -279,10 +280,12 @@ class Config:
         self.limit_concurrency = limit_concurrency
         self.limit_max_requests = limit_max_requests
         self.limit_max_requests_jitter = limit_max_requests_jitter
+        self.limit_connection_max_age = limit_connection_max_age
         self.backlog = backlog
         self.timeout_keep_alive = timeout_keep_alive
         self.timeout_notify = timeout_notify
         self.timeout_graceful_shutdown = timeout_graceful_shutdown
+        self.timeout_lame_duck = timeout_lame_duck
         self.timeout_worker_healthcheck = timeout_worker_healthcheck
         self.callback_notify = callback_notify
         self.ssl_keyfile = ssl_keyfile
@@ -575,6 +578,7 @@ class Config:
                 uds_perms = 0o666
                 os.chmod(self.uds, uds_perms)
             except OSError as exc:  # pragma: full coverage
+                sock.close()
                 logger.error(exc)
                 sys.exit(STARTUP_FAILURE)
 
@@ -597,7 +601,7 @@ class Config:
                 family = socket.AF_INET6
                 addr_format = "%s://[%s]:%d"
 
-            sock = socket.socket(family=family)
+            sock = socket.socket(family=family, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((self.host, self.port))

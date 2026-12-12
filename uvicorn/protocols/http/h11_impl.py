@@ -4,7 +4,9 @@ import asyncio
 import contextvars
 import http
 import logging
-import sys
+import math
+import random
+import time
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -77,6 +79,10 @@ class H11Protocol(asyncio.Protocol):
         # Timeouts
         self.timeout_keep_alive_task: asyncio.TimerHandle | None = None
         self.timeout_keep_alive = config.timeout_keep_alive
+        self.deadline = math.inf
+        if config.limit_connection_max_age is not None:
+            # Up to 10% early, so connections opened together do not all reconnect together.
+            self.deadline = time.monotonic() + config.limit_connection_max_age * random.uniform(0.9, 1)
 
         # Shared server state
         self.server_state = server_state
@@ -100,6 +106,8 @@ class H11Protocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -253,14 +261,12 @@ class H11Protocol(asyncio.Protocol):
                     message_event=asyncio.Event(),
                     on_response=self.on_response_complete,
                 )
+                self.cycle.keep_alive = time.monotonic() < self.deadline
                 if self.config.reset_contextvars:
                     # Opt-in workaround for https://github.com/python/cpython/issues/140947:
                     # asyncio can leak context vars between tasks. Hides context set in the
                     # lifespan or by external instrumentation.
-                    if sys.version_info >= (3, 11):  # pragma: py-lt-311
-                        task = self.loop.create_task(self.cycle.run_asgi(app), context=contextvars.Context())
-                    else:  # pragma: py-gte-311
-                        task = contextvars.Context().run(self.loop.create_task, self.cycle.run_asgi(app))
+                    task = self.loop.create_task(self.cycle.run_asgi(app), context=contextvars.Context())
                 else:
                     task = self.loop.create_task(self.cycle.run_asgi(app))
                 task.add_done_callback(self.tasks.discard)
@@ -300,8 +306,8 @@ class H11Protocol(asyncio.Protocol):
             app_state=self.app_state,
         )
         protocol.connection_made(self.transport)
-        protocol.data_received(b"".join(output))
         self.transport.set_protocol(protocol)
+        protocol.data_received(b"".join(output))
 
     def send_400_response(self, msg: str) -> None:
         reason = STATUS_PHRASES[400]
@@ -339,6 +345,14 @@ class H11Protocol(asyncio.Protocol):
         if self.conn.our_state is h11.DONE and self.conn.their_state is h11.DONE:
             self.conn.start_next_cycle()
             self.handle_events()
+
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: the next response closes the connection.
+        """
+        self.deadline = time.monotonic()
+        if self.cycle is not None and not self.cycle.response_started:
+            self.cycle.keep_alive = False
 
     def shutdown(self) -> None:
         """
@@ -485,7 +499,10 @@ class RequestResponseCycle:
             status = message["status"]
             headers = self.default_headers + list(message.get("headers", []))
 
-            if CLOSE_HEADER in self.scope["headers"] and CLOSE_HEADER not in headers:
+            if (not self.keep_alive or CLOSE_HEADER in self.scope["headers"]) and not any(
+                name.lower() == b"connection" and b"close" in [token.lower().strip() for token in value.split(b",")]
+                for name, value in headers
+            ):
                 headers = headers + [CLOSE_HEADER]
 
             if self.access_log:

@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import pytest
 
@@ -179,6 +179,7 @@ class MockTransport:
         self.closed = False
         self.buffer = b""
         self.read_paused = False
+        self.protocol: asyncio.Protocol | None = None
 
     def get_extra_info(self, key: Any):
         return {"sockname": self.sockname, "peername": self.peername, "sslcontext": self.sslcontext}.get(key)
@@ -204,7 +205,7 @@ class MockTransport:
         self.buffer = b""
 
     def set_protocol(self, protocol: asyncio.Protocol):
-        pass
+        self.protocol = protocol
 
 
 class MockTimerHandle:
@@ -256,7 +257,9 @@ class MockTask:
 
 
 class MockProtocol(asyncio.Protocol):
+    connections: set[asyncio.Protocol]
     loop: MockLoop
+    tasks: set[asyncio.Task[Any]]
     transport: MockTransport
     timeout_keep_alive_task: asyncio.TimerHandle | None
     ws_protocol_class: type[WSProtocol] | None
@@ -276,6 +279,7 @@ def get_connected_protocol(
     lifespan = lifespan or LifespanOff(config)
     server_state = ServerState()
     protocol = http_protocol_cls(config=config, server_state=server_state, app_state=lifespan.state, _loop=loop)  # type: ignore
+    transport.set_protocol(protocol)
     protocol.connection_made(transport)  # type: ignore[arg-type]
     return protocol  # type: ignore[return-value]
 
@@ -288,6 +292,21 @@ async def test_get_request(http_protocol_cls: type[HTTPProtocol]):
     await protocol.loop.run_one()
     assert b"HTTP/1.1 200 OK" in protocol.transport.buffer
     assert b"Hello, world" in protocol.transport.buffer
+
+
+async def test_header_value_strips_surrounding_whitespace(http_protocol_cls: type[HTTPProtocol]):
+    headers: list[tuple[bytes, bytes]] = []
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        assert scope["type"] == "http"
+        headers.extend(scope["headers"])
+        await Response("Hello, world", media_type="text/plain")(scope, receive, send)
+
+    protocol = get_connected_protocol(app, http_protocol_cls)
+    protocol.data_received(b"GET / HTTP/1.1\r\nHost: example.org\r\nX-Test: \t hello \t \r\n\r\n")
+    await protocol.loop.run_one()
+    assert b"HTTP/1.1 200 OK" in protocol.transport.buffer
+    assert (b"x-test", b"hello") in headers
 
 
 @pytest.mark.parametrize(
@@ -345,7 +364,17 @@ async def test_invalid_header_name(http_protocol_cls: type[HTTPProtocol], name: 
     assert protocol.transport.is_closing()
 
 
-@pytest.mark.parametrize("path", ["/", "/?foo", "/?foo=bar", "/?foo=bar&baz=1"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/?foo",
+        "/?foo=bar",
+        "/?foo=bar&baz=1",
+        pytest.param("/one%2Ftwo", id="percent-encoded-slash"),
+        pytest.param("/%41", id="percent-encoded-letter"),
+    ],
+)
 async def test_request_logging(path: str, http_protocol_cls: type[HTTPProtocol], caplog: pytest.LogCaptureFixture):
     get_request_with_query_string = b"\r\n".join(
         [f"GET {path} HTTP/1.1".encode("ascii"), b"Host: example.org", b"", b""]
@@ -359,6 +388,21 @@ async def test_request_logging(path: str, http_protocol_cls: type[HTTPProtocol],
     protocol.data_received(get_request_with_query_string)
     await protocol.loop.run_one()
     assert f'"GET {path} HTTP/1.1" 200' in caplog.records[0].message
+
+
+async def test_request_logging_escapes_quotes(http_protocol_cls: type[HTTPProtocol], caplog: pytest.LogCaptureFixture):
+    if http_protocol_cls.__name__ == "ZttpProtocol":
+        pytest.skip("zttp rejects quotes in the request target")
+
+    caplog.set_level(logging.INFO, logger="uvicorn.access")
+    logging.getLogger("uvicorn.access").propagate = True
+
+    app = Response("Hello, world", media_type="text/plain")
+
+    protocol = get_connected_protocol(app, http_protocol_cls, log_config=None)
+    protocol.data_received(b'GET /foo"bar?a"b HTTP/1.1\r\nHost: example.org\r\n\r\n')
+    await protocol.loop.run_one()
+    assert '"GET /foo%22bar?a%22b HTTP/1.1" 200' in caplog.records[0].message
 
 
 async def test_head_request(http_protocol_cls: type[HTTPProtocol]):
@@ -467,6 +511,41 @@ async def test_keepalive_timeout_with_pipelined_websocket_upgrade(
     await protocol.loop.run_one()
 
     assert protocol.timeout_keep_alive_task is None
+
+
+async def test_websocket_upgrade_failure_cleans_up_connection(http_protocol_cls: type[HTTPProtocol]):
+    app_called = False
+    connection_lost_calls = 0
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        nonlocal app_called
+        app_called = True  # pragma: no cover - failed upgrades must not invoke the app
+
+    class FailingWebSocketProtocol(asyncio.Protocol):
+        def __init__(self, config: Config, server_state: ServerState, app_state: dict[str, Any]) -> None:
+            self.connections = cast(set[asyncio.Protocol], server_state.connections)
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.connections.add(self)
+
+        def data_received(self, data: bytes) -> None:
+            raise RuntimeError("initial WebSocket processing failed")
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            nonlocal connection_lost_calls
+            connection_lost_calls += 1
+            self.connections.remove(self)
+
+    protocol = get_connected_protocol(app, http_protocol_cls, ws=FailingWebSocketProtocol)
+    with pytest.raises(RuntimeError, match="initial WebSocket processing failed"):
+        protocol.data_received(UPGRADE_REQUEST)
+
+    assert isinstance(protocol.transport.protocol, FailingWebSocketProtocol)
+    protocol.transport.protocol.connection_lost(None)
+    assert connection_lost_calls == 1
+    assert not protocol.connections
+    assert not protocol.tasks
+    assert not app_called
 
 
 async def test_close(http_protocol_cls: type[HTTPProtocol]):
@@ -893,7 +972,51 @@ async def test_shutdown_during_request(http_protocol_cls: type[HTTPProtocol]):
     protocol.shutdown()  # type: ignore[attr-defined]
     await protocol.loop.run_one()
     assert b"HTTP/1.1 204 No Content" in protocol.transport.buffer
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
     assert protocol.transport.is_closing()
+
+
+async def test_shutdown_during_request_keeps_app_connection_close_header(http_protocol_cls: type[HTTPProtocol]):
+    app = Response("Hello, world", media_type="text/plain", headers={"connection": "close"})
+
+    protocol = get_connected_protocol(app, http_protocol_cls)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    protocol.shutdown()  # type: ignore[attr-defined]
+    await protocol.loop.run_one()
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
+    assert protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age(http_protocol_cls: type[HTTPProtocol]):
+    app = Response("Hello, world", media_type="text/plain")
+
+    protocol = get_connected_protocol(app, http_protocol_cls, limit_connection_max_age=0)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    await protocol.loop.run_one()
+    assert b"HTTP/1.1 200 OK" in protocol.transport.buffer
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
+    assert protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age_keeps_app_connection_close_header(http_protocol_cls: type[HTTPProtocol]):
+    app = Response("Hello, world", media_type="text/plain", headers={"connection": "close"})
+
+    protocol = get_connected_protocol(app, http_protocol_cls, limit_connection_max_age=0)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    await protocol.loop.run_one()
+    assert protocol.transport.buffer.lower().count(b"connection: close") == 1
+    assert protocol.transport.is_closing()
+
+
+async def test_limit_connection_max_age_not_reached(http_protocol_cls: type[HTTPProtocol]):
+    app = Response("Hello, world", media_type="text/plain")
+
+    protocol = get_connected_protocol(app, http_protocol_cls, limit_connection_max_age=3600)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    await protocol.loop.run_one()
+    assert b"HTTP/1.1 200 OK" in protocol.transport.buffer
+    assert b"connection: close" not in protocol.transport.buffer.lower()
+    assert not protocol.transport.is_closing()
 
 
 async def test_shutdown_during_idle(http_protocol_cls: type[HTTPProtocol]):
@@ -1041,6 +1164,8 @@ async def test_scopes(
         pytest.param(b"G?T / HTTP/1.1", id="invalid-method"),
         pytest.param(b"GET /?x=y z HTTP/1.1", id="invalid-path"),
         pytest.param(b"GET / HTTP1.1", id="invalid-http-version"),
+        pytest.param(b"GET /caf\xc3\xa9 HTTP/1.1", id="non-ascii-path"),
+        pytest.param(b"GET /?q=caf\xc3\xa9 HTTP/1.1", id="non-ascii-query"),
     ],
 )
 async def test_invalid_http_request(

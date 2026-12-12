@@ -95,6 +95,25 @@ Uvicorn provides the following resource limiting:
 * Concurrency (`--limit-concurrency`). Defaults to `None`. If set, this provides a maximum number of concurrent tasks *or* open connections that should be allowed. Any new requests that arrive once this limit has been reached will result in a "503 Service Unavailable" response. Setting this value to a limit that you know your servers are able to support will help ensure reliable resource usage, even against significantly over-resourced servers.
 * Backlog (`--backlog`). Defaults to `2048`. The maximum number of connections the operating system will hold in the socket's accept queue before the worker accepts them. This is passed straight to the listening socket's `listen()` call.
 * Max requests (`--limit-max-requests`). Defaults to `None`. If set, this provides a maximum number of HTTP requests that will be serviced before terminating a process. Together with a process manager this can be used to prevent memory leaks from impacting long running processes.
+* Connection max age (`--limit-connection-max-age`). Defaults to `None`. If set, a connection older than this many seconds closes after the next request it serves. See [Connection max age](#connection-max-age).
+
+### Connection max age
+
+```shell
+uvicorn main:app --limit-connection-max-age 300
+```
+
+A client reuses one keep-alive connection for many requests. A load balancer that balances per connection, such as a Kubernetes `Service`, picks the server only when the connection opens. A busy client therefore stays on the same process, and replicas added by a scale-up get none of its traffic.
+
+With `--limit-connection-max-age`, a connection older than the limit closes after the next request it serves. The client reconnects and is balanced again.
+
+* On HTTP/1.1, the response carries `Connection: close`, and the connection closes once it is sent.
+* On HTTP/2, Uvicorn sends `GOAWAY` when the request arrives. It still serves the streams the client opened before reading it, then closes the connection.
+* An idle connection is not closed because of its age, since the client may be sending a request on it at that moment. It closes on `--timeout-keep-alive` as usual.
+* Each connection's limit is up to 10% shorter than the value you set, picked at random. Connections opened together, for example right after a deploy, then do not all reconnect together.
+
+!!! note "You do not need this behind a proxy that balances per request"
+    A proxy such as nginx, Envoy, or an application load balancer can pick a Uvicorn replica for every request, so traffic already spreads across replicas. This only holds when the proxy knows the replicas themselves. A proxy that forwards to a Kubernetes `Service` address is balanced per connection again.
 
 ### Concurrency and backlog
 
@@ -135,6 +154,27 @@ Graceful process shutdowns are particularly important during a restart period. D
 * Wait for any background tasks to run to completion, such as occurs when the ASGI application has sent the HTTP response, but the asyncio task has not yet run to completion.
 
 Uvicorn handles process shutdown gracefully, ensuring that connections are properly finalized, and all tasks have run to completion. During a shutdown period Uvicorn will ensure that responses and tasks must still complete within the configured timeout periods.
+
+### Lame duck
+
+A load balancer takes a few seconds to notice that a server is stopping. Requests it sends in that time to a server that has stopped listening fail. Clients that hold keep-alive connections also keep sending requests on them until the server closes them.
+
+With `--timeout-lame-duck`, a shutdown starts with a lame duck period of that many seconds:
+
+```shell
+uvicorn main:app --timeout-lame-duck 5 --timeout-graceful-shutdown 10
+```
+
+During the lame duck, Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:
+
+* On HTTP/1.1, the next response on each connection carries `Connection: close`, and the connection closes once it is sent. A response that already started when the lame duck began completes as usual, and the response after it closes the connection. A connection opened during the lame duck serves one request.
+* On HTTP/2, Uvicorn sends `GOAWAY` to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if no request arrives first, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.
+* A WebSocket stays open until the graceful shutdown closes it.
+
+After the lame duck, Uvicorn stops listening and the graceful shutdown runs as usual, bounded by `--timeout-graceful-shutdown`. A second `Ctrl+C` ends the lame duck at once.
+
+!!! tip "Fail the readiness probe during the lame duck"
+    Uvicorn does not know which endpoint your load balancer probes. Make it return an error once shutdown starts, so the load balancer stops sending new connections while Uvicorn still serves the ones it has.
 
 ---
 

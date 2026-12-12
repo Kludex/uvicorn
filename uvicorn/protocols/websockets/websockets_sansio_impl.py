@@ -6,11 +6,10 @@ import logging
 import random
 import re
 import struct
-import sys
 from asyncio import TimerHandle
 from asyncio.transports import BaseTransport, Transport
 from http import HTTPStatus
-from typing import Any, Literal, cast
+from typing import Any, Literal, assert_never, cast
 from urllib.parse import unquote
 
 from websockets import __version__ as websockets_version
@@ -37,11 +36,6 @@ from uvicorn.protocols.utils import (
     is_ssl,
 )
 from uvicorn.server import ServerState
-
-if sys.version_info >= (3, 11):  # pragma: no cover
-    from typing import assert_never
-else:  # pragma: no cover
-    from typing_extensions import assert_never
 
 # Compare version numerically; a lexicographic string compare is wrong
 # (e.g. "9.0" > "17.0" and "17.10" < "17.9").
@@ -145,7 +139,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.stop_keepalive()
-        code = 1005 if self.handshake_complete else 1006
+        code = 1005 if self.handshake_complete and self.initial_response is None else 1006
         self.queue.put_nowait({"type": "websocket.disconnect", "code": code})
         self.connections.remove(self)
 
@@ -179,6 +173,11 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         """
         self.writable.set()  # pragma: full coverage
 
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins. A WebSocket has no way to ask the client to reconnect.
+        """
+
     def shutdown(self) -> None:
         self.stop_keepalive()
         if self.close_sent:
@@ -187,7 +186,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                 self.close_timer = None
             self.transport.close()
             return
-        if self.handshake_complete:
+        if self.handshake_complete and self.initial_response is None:
             self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
             self.conn.send_close(1012)
             output = self.conn.data_to_send()
@@ -200,6 +199,9 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.conn.receive_data(data)
         if self.conn.parser_exc is not None:  # pragma: no cover
             self.handle_parser_exception()
+            return
+        if self.conn.handshake_exc is not None and not self.handshake_initiated:
+            self.handle_handshake_exception()
             return
         self.handle_events()
 
@@ -405,6 +407,17 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.close_sent = True
         self.transport.close()
 
+    def handle_handshake_exception(self) -> None:
+        # websockets couldn't parse the handshake request. It queues a 414/431 for exceeded limits
+        # (websockets >= 17) and only an EOF otherwise, so we answer with a 400 in that case.
+        self.handshake_complete = True
+        self.close_sent = True
+        output = b"".join(self.conn.data_to_send())
+        if not output:
+            output = self.conn.reject(400, "Failed to open a WebSocket connection: invalid request.\n").serialize()
+        self.transport.write(output)
+        self.transport.close()
+
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
 
@@ -491,6 +504,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
                     for name, value in list(message.get("headers", []))
                 ]
                 self.initial_response = (message["status"], headers, b"")
+                self.handshake_complete = True
             else:
                 raise RuntimeError(
                     "Expected ASGI message 'websocket.accept', 'websocket.close' "

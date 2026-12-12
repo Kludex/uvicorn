@@ -9,6 +9,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from configparser import RawConfigParser
+from pathlib import Path
 from typing import IO, Any, get_args
 
 import click
@@ -56,6 +57,16 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
         )
     )
     ctx.exit()
+
+
+def _parse_headers(ctx: click.Context, param: click.Parameter, value: tuple[str, ...]) -> list[tuple[str, str]]:
+    headers = []
+    for header in value:
+        name, sep, val = header.partition(":")
+        if not sep or not name:
+            raise click.BadParameter(f"Expected 'Name:Value' format, got {header!r}.")
+        headers.append((name, val))
+    return headers
 
 
 @click.command(context_settings={"auto_envvar_prefix": "UVICORN"})
@@ -281,11 +292,18 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
 )
 @click.option(
     "--limit-max-requests-jitter",
-    type=int,
+    type=click.IntRange(min=0),
     default=0,
     help="Maximum jitter to add to limit_max_requests."
     " Staggers worker restarts to avoid all workers restarting simultaneously.",
     show_default=True,
+)
+@click.option(
+    "--limit-connection-max-age",
+    type=click.IntRange(min=0),
+    default=None,
+    help="Close an HTTP connection after the response to the first request it receives once it is this many"
+    " seconds old, minus a random jitter of up to 10%.",
 )
 @click.option(
     "--timeout-keep-alive",
@@ -299,6 +317,13 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
     type=int,
     default=None,
     help="Maximum number of seconds to wait for graceful shutdown.",
+)
+@click.option(
+    "--timeout-lame-duck",
+    type=click.IntRange(min=0),
+    default=0,
+    help="Seconds to keep accepting connections at shutdown, while each one closes after its next response.",
+    show_default=True,
 )
 @click.option(
     "--timeout-worker-healthcheck",
@@ -354,6 +379,7 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
     "--header",
     "headers",
     multiple=True,
+    callback=_parse_headers,
     help="Specify custom default HTTP response headers as a Name:Value pair",
 )
 @click.option(
@@ -428,8 +454,10 @@ def main(
     backlog: int,
     limit_max_requests: int,
     limit_max_requests_jitter: int,
+    limit_connection_max_age: int | None,
     timeout_keep_alive: int,
     timeout_graceful_shutdown: int | None,
+    timeout_lame_duck: int,
     timeout_worker_healthcheck: int,
     ssl_keyfile: str,
     ssl_certfile: str,
@@ -438,7 +466,7 @@ def main(
     ssl_cert_reqs: int,
     ssl_ca_certs: str,
     ssl_ciphers: str | None,
-    headers: list[str],
+    headers: list[tuple[str, str]],
     use_colors: bool,
     app_dir: str,
     h11_max_incomplete_event_size: int | None,
@@ -481,8 +509,10 @@ def main(
         backlog=backlog,
         limit_max_requests=limit_max_requests,
         limit_max_requests_jitter=limit_max_requests_jitter,
+        limit_connection_max_age=limit_connection_max_age,
         timeout_keep_alive=timeout_keep_alive,
         timeout_graceful_shutdown=timeout_graceful_shutdown,
+        timeout_lame_duck=timeout_lame_duck,
         timeout_worker_healthcheck=timeout_worker_healthcheck,
         ssl_keyfile=ssl_keyfile,
         ssl_certfile=ssl_certfile,
@@ -491,7 +521,7 @@ def main(
         ssl_cert_reqs=ssl_cert_reqs,
         ssl_ca_certs=ssl_ca_certs,
         ssl_ciphers=ssl_ciphers,
-        headers=[header.split(":", 1) for header in headers],  # type: ignore[misc]
+        headers=headers,
         use_colors=use_colors,
         factory=factory,
         app_dir=app_dir,
@@ -537,8 +567,10 @@ def run(
     backlog: int = 2048,
     limit_max_requests: int | None = None,
     limit_max_requests_jitter: int = 0,
+    limit_connection_max_age: int | None = None,
     timeout_keep_alive: int = 5,
     timeout_graceful_shutdown: int | None = None,
+    timeout_lame_duck: int = 0,
     timeout_worker_healthcheck: int = 5,
     ssl_keyfile: str | os.PathLike[str] | None = None,
     ssl_certfile: str | os.PathLike[str] | None = None,
@@ -594,8 +626,10 @@ def run(
         backlog=backlog,
         limit_max_requests=limit_max_requests,
         limit_max_requests_jitter=limit_max_requests_jitter,
+        limit_connection_max_age=limit_connection_max_age,
         timeout_keep_alive=timeout_keep_alive,
         timeout_graceful_shutdown=timeout_graceful_shutdown,
+        timeout_lame_duck=timeout_lame_duck,
         timeout_worker_healthcheck=timeout_worker_healthcheck,
         ssl_keyfile=ssl_keyfile,
         ssl_certfile=ssl_certfile,
@@ -633,7 +667,7 @@ def run(
     except KeyboardInterrupt:  # pragma: full coverage
         pass
     finally:
-        if config.uds and os.path.exists(config.uds):
+        if config.uds and os.path.exists(config.uds) and Path(config.uds).is_socket():
             os.remove(config.uds)  # pragma: py-win32
 
     if not server.started and not config.should_reload and config.workers == 1:

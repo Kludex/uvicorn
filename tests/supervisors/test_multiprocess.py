@@ -80,9 +80,10 @@ def test_multiprocess_run() -> None:
     """
     config = Config(app=app, workers=2)
     supervisor = Multiprocess(config, sockets=[])
-    threading.Thread(target=supervisor.run, daemon=True).start()
+    thread = threading.Thread(target=supervisor.run, daemon=True)
+    thread.start()
     supervisor.signal_queue.append(signal.SIGINT)
-    supervisor.join_all()
+    thread.join()
 
 
 @new_console_in_windows
@@ -151,14 +152,17 @@ def test_multiprocess_sigbreak() -> None:  # pragma: py-not-win32
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="platform unsupports SIGHUP")
-def test_multiprocess_sighup() -> None:
+def test_multiprocess_sighup(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Ensure that the SIGHUP signal is handled as expected.
     """
-    config = Config(app=app, workers=2, timeout_worker_healthcheck=30)
+    # A worker that hasn't exec'd yet swallows SIGTERM, so only terminate workers that answer a ping.
+    monkeypatch.setattr(Process, "is_ready", Process.ping)
+    config = Config(app=app, workers=2)
     supervisor = Multiprocess(config, sockets=[])
     try:
         supervisor.init_processes()
+        assert all(process.ping() for process in supervisor.processes)
         pids = [process.pid for process in supervisor.processes]
         supervisor.signal_queue.append(signal.SIGHUP)
         supervisor.handle_signals()
@@ -212,12 +216,17 @@ def test_multiprocess_sigttin() -> None:
     """
     config = Config(app=app, workers=2)
     supervisor = Multiprocess(config, sockets=[])
-    threading.Thread(target=supervisor.run, daemon=True).start()
-    supervisor.signal_queue.append(signal.SIGTTIN)
-    time.sleep(1)
-    assert len(supervisor.processes) == 3
-    supervisor.signal_queue.append(signal.SIGINT)
-    supervisor.join_all()
+    try:
+        supervisor.init_processes()
+        supervisor.signal_queue.append(signal.SIGTTIN)
+        supervisor.handle_signals()
+
+        assert len(supervisor.processes) == 3
+        # A worker that hasn't exec'd yet swallows SIGTERM, so wait for every worker to answer a ping.
+        assert all(process.ping() for process in supervisor.processes)
+    finally:
+        supervisor.terminate_all()
+        supervisor.join_all()
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGTTOU"), reason="platform unsupports SIGTTOU")
@@ -227,12 +236,17 @@ def test_multiprocess_sigttou() -> None:
     """
     config = Config(app=app, workers=2)
     supervisor = Multiprocess(config, sockets=[])
-    threading.Thread(target=supervisor.run, daemon=True).start()
-    supervisor.signal_queue.append(signal.SIGTTOU)
-    time.sleep(1)
-    assert len(supervisor.processes) == 1
-    supervisor.signal_queue.append(signal.SIGTTOU)
-    time.sleep(1)
-    assert len(supervisor.processes) == 1
-    supervisor.signal_queue.append(signal.SIGINT)
-    supervisor.join_all()
+    try:
+        supervisor.init_processes()
+        # A worker that hasn't exec'd yet swallows SIGTERM, so wait for every worker to answer a ping.
+        assert all(process.ping() for process in supervisor.processes)
+        supervisor.signal_queue.append(signal.SIGTTOU)
+        supervisor.handle_signals()
+        assert len(supervisor.processes) == 1
+
+        supervisor.signal_queue.append(signal.SIGTTOU)
+        supervisor.handle_signals()
+        assert len(supervisor.processes) == 1
+    finally:
+        supervisor.terminate_all()
+        supervisor.join_all()
