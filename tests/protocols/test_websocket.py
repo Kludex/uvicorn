@@ -16,7 +16,7 @@ from websockets.typing import Subprotocol
 from websockets.uri import parse_uri
 
 from tests.response import Response
-from tests.utils import run_server
+from tests.utils import run_lame_duck_server, run_server, start_lame_duck
 from uvicorn._types import (
     ASGIApplication,
     ASGIReceiveCallable,
@@ -1923,3 +1923,25 @@ async def test_server_keepalive_disabled(
             protocol = list(server.server_state.connections)[0]
             assert isinstance(protocol, (_WSProtocol, WebSocketsSansIOProtocol))
             assert protocol.ping_timer is None
+
+
+async def test_lame_duck_keeps_websocket_open(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    class App(WebSocketResponse):
+        async def websocket_connect(self, message: WebSocketConnectEvent):
+            await self.send({"type": "websocket.accept"})
+
+        async def websocket_receive(self, message: WebSocketReceiveEvent):
+            _text = message.get("text")
+            assert _text is not None
+            await self.send({"type": "websocket.send", "text": _text})
+
+    config = Config(
+        app=App, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60
+    )
+    async with run_lame_duck_server(config) as server, connect(f"ws://127.0.0.1:{unused_tcp_port}") as websocket:
+        await start_lame_duck(server)
+
+        await websocket.send("still here")
+        assert await websocket.recv() == "still here"

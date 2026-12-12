@@ -99,6 +99,8 @@ class H11Protocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -336,6 +338,14 @@ class H11Protocol(asyncio.Protocol):
         if self.conn.our_state is h11.DONE and self.conn.their_state is h11.DONE:
             self.conn.start_next_cycle()
             self.handle_events()
+
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: the next response closes the connection.
+        """
+        self.deadline = time.monotonic()
+        if self.cycle is not None and not self.cycle.response_started:
+            self.cycle.keep_alive = False
 
     def shutdown(self) -> None:
         """

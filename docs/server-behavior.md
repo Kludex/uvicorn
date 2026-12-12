@@ -133,6 +133,27 @@ Graceful process shutdowns are particularly important during a restart period. D
 
 Uvicorn handles process shutdown gracefully, ensuring that connections are properly finalized, and all tasks have run to completion. During a shutdown period Uvicorn will ensure that responses and tasks must still complete within the configured timeout periods.
 
+### Lame duck
+
+A load balancer takes a few seconds to notice that a server is stopping. Requests it sends in that time to a server that has stopped listening fail. Clients that hold keep-alive connections also keep sending requests on them until the server closes them.
+
+With `--timeout-lame-duck`, a shutdown starts with a lame duck period of that many seconds:
+
+```shell
+uvicorn main:app --timeout-lame-duck 5 --timeout-graceful-shutdown 10
+```
+
+During the lame duck, Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:
+
+* On HTTP/1.1, the next response on each connection carries `Connection: close`, and the connection closes once it is sent. A response that already started when the lame duck began completes as usual, and the response after it closes the connection. A connection opened during the lame duck serves one request.
+* On HTTP/2, Uvicorn sends `GOAWAY` to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if no request arrives first, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.
+* A WebSocket stays open until the graceful shutdown closes it.
+
+After the lame duck, Uvicorn stops listening and the graceful shutdown runs as usual, bounded by `--timeout-graceful-shutdown`. A second `Ctrl+C` ends the lame duck at once.
+
+!!! tip "Fail the readiness probe during the lame duck"
+    Uvicorn does not know which endpoint your load balancer probes. Make it return an error once shutdown starts, so the load balancer stops sending new connections while Uvicorn still serves the ones it has.
+
 ---
 
 ## HTTP Pipelining
