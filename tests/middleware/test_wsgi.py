@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import concurrent.futures
 import io
 import sys
-from collections.abc import AsyncGenerator, Callable
+import time
+from collections.abc import AsyncGenerator, Callable, Iterator
 
 import a2wsgi
 import httpx2
 import pytest
 
-from uvicorn._types import Environ, HTTPRequestEvent, HTTPScope, StartResponse
+from uvicorn._types import ASGISendEvent, Environ, HTTPRequestEvent, HTTPScope, StartResponse
 from uvicorn.middleware import wsgi
 
 
@@ -109,6 +111,55 @@ async def test_wsgi_exc_info(wsgi_middleware: Callable) -> None:
         response = await client.get("/")
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
+
+
+@pytest.mark.anyio
+async def test_wsgi_stops_producing_after_client_disconnect() -> None:
+    pulled = 0
+    sent: list[ASGISendEvent] = []
+
+    def endless_stream(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
+        nonlocal pulled
+        start_response("200 OK", [("Content-Type", "text/plain")], None)
+        deadline = time.monotonic() + 5
+        while pulled < 1000:
+            pulled += 1
+            yield b"chunk"
+            # Hold back until the failed send has been seen, so the next chunk is pulled after it.
+            while not responder.disconnected and time.monotonic() < deadline:
+                time.sleep(0.001)
+
+    async def receive() -> HTTPRequestEvent:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: ASGISendEvent) -> None:
+        if message["type"] == "http.response.body":
+            raise OSError("client disconnected")
+        sent.append(message)
+
+    scope: HTTPScope = {
+        "asgi": {"version": "3.0", "spec_version": "2.0"},
+        "scheme": "http",
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "path": "/",
+        "raw_path": b"/",
+        "root_path": "",
+        "client": None,
+        "server": None,
+        "query_string": b"",
+        "headers": [],
+        "extensions": {},
+    }
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        responder = wsgi.WSGIResponder(endless_stream, executor, scope)
+        await responder(receive, send)
+
+    assert [message["type"] for message in sent] == ["http.response.start"]
+    assert responder.disconnected
+    assert pulled == 2
+    assert not responder.send_queue
 
 
 def test_build_environ_encoding() -> None:

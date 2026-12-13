@@ -115,6 +115,7 @@ class WSGIResponder:
         self.send_queue: deque[ASGISendEvent | None] = deque()
         self.loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
         self.response_started = False
+        self.disconnected = False
         self.exc_info: ExcInfo | None = None
 
     async def __call__(self, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
@@ -149,7 +150,14 @@ class WSGIResponder:
                 message = self.send_queue.popleft()
                 if message is None:
                     return
-                await send(message)
+                if self.disconnected:
+                    continue
+                try:
+                    await send(message)
+                except OSError:
+                    # The client went away: discard the rest of the output and
+                    # let the producer stop, rather than queueing it forever.
+                    self.disconnected = True
             else:  # pragma: no cover
                 await self.send_event.wait()
                 self.send_event.clear()
@@ -176,6 +184,8 @@ class WSGIResponder:
 
     def wsgi(self, environ: Environ, start_response: StartResponse) -> None:
         for chunk in self.app(environ, start_response):  # type: ignore
+            if self.disconnected:
+                break
             response_body: HTTPResponseBodyEvent = {
                 "type": "http.response.body",
                 "body": chunk,
