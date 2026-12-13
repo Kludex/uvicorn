@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import ssl
 import sys
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from uvicorn.config import Config
 from uvicorn.lifespan.off import LifespanOff
 from uvicorn.lifespan.on import LifespanOn
 from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT
+from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.server import ServerState
 
 try:
@@ -704,6 +706,90 @@ async def test_rst_stream_disconnects_the_app():
 
     assert received_disconnect
     assert not protocol.transport.is_closing()
+
+
+async def test_send_after_rst_stream_raises() -> None:
+    got_disconnected = False
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        nonlocal got_disconnected
+        assert await receive() == {"type": "http.disconnect"}
+        try:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+        except ClientDisconnected:
+            got_disconnected = True
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    stream = client.request(b"POST", b"/", end=False)
+    protocol.data_received(client.data_to_send())
+    protocol.data_received(frame(0x03, 0, stream.stream_id, (0x8).to_bytes(4, "big")))
+    await protocol.loop.run_one()
+
+    assert got_disconnected
+    assert not protocol.transport.is_closing()
+
+
+async def test_uncaught_disconnect_on_send_is_not_an_error(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.ERROR, logger="uvicorn.error")
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    stream = client.request(b"POST", b"/", end=False)
+    protocol.data_received(client.data_to_send())
+    protocol.data_received(frame(0x03, 0, stream.stream_id, (0x8).to_bytes(4, "big")))
+    await protocol.loop.run_one()
+
+    assert caplog.records == []
+
+
+async def test_error_after_rst_stream_does_not_send_500(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.ERROR, logger="uvicorn.error")
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()
+        raise RuntimeError("boom")
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    stream = client.request(b"POST", b"/", end=False)
+    protocol.data_received(client.data_to_send())
+    buffer = protocol.transport.buffer
+    protocol.data_received(frame(0x03, 0, stream.stream_id, (0x8).to_bytes(4, "big")))
+    await protocol.loop.run_one()
+
+    assert any("Exception in ASGI application" in record.message for record in caplog.records)
+    assert protocol.transport.buffer == buffer
+
+
+async def test_send_500_response_swallows_disconnect() -> None:
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        pass
+
+    protocol = get_connected_protocol(app)
+    client = H2Client()
+
+    stream = client.request()
+    protocol.data_received(client.data_to_send())
+    cycle = protocol.cycles[stream.stream_id]
+
+    cycle.flow.pause_writing()
+    send_task = asyncio.create_task(cycle.send_500_response())
+    await asyncio.sleep(0)
+    assert not send_task.done()
+
+    cycle.disconnected = True
+    cycle.flow.resume_writing()
+    await send_task
+
+    await protocol.loop.run_one()
 
 
 async def test_rst_stream_unblocks_a_send_waiting_on_a_paused_transport():

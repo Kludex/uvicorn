@@ -25,7 +25,14 @@ from uvicorn._types import (
 from uvicorn.config import Config
 from uvicorn.logging import TRACE_LOG_LEVEL
 from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT, FlowControl, service_unavailable
-from uvicorn.protocols.utils import get_client_addr, get_local_addr, get_path_with_query_string, get_remote_addr, is_ssl
+from uvicorn.protocols.utils import (
+    ClientDisconnected,
+    get_client_addr,
+    get_local_addr,
+    get_path_with_query_string,
+    get_remote_addr,
+    is_ssl,
+)
 from uvicorn.server import ServerState
 
 # RFC 9113 section 8.2.2: connection-specific headers MUST NOT appear in
@@ -212,7 +219,7 @@ class ZttpH2Protocol(asyncio.Protocol):
         full_raw_path = self.root_path.encode("ascii") + event.path
         scope: HTTPScope = {
             "type": "http",
-            "asgi": {"version": self.asgi_version, "spec_version": "2.3"},
+            "asgi": {"version": self.asgi_version, "spec_version": "2.5"},
             "http_version": "2",
             "server": self.server,
             "client": self.client,
@@ -435,13 +442,16 @@ class RequestResponseCycle:
             result = await app(  # type: ignore[func-returns-value]
                 self.scope, self.receive, self.send
             )
+        except ClientDisconnected:
+            pass
         except BaseException as exc:
             msg = "Exception in ASGI application\n"
             self.logger.error(msg, exc_info=exc)
-            if not self.response_started:
-                await self.send_500_response()
-            else:
-                self.abort_stream()
+            if not self.disconnected:
+                if not self.response_started:
+                    await self.send_500_response()
+                else:
+                    self.abort_stream()
         else:
             if result is not None:
                 msg = "ASGI callable should return None, but returned '%s'."
@@ -473,13 +483,18 @@ class RequestResponseCycle:
             "status": 500,
             "headers": [(b"content-type", b"text/plain; charset=utf-8")],
         }
-        await self.send(response_start_event)
         response_body_event: HTTPResponseBodyEvent = {
             "type": "http.response.body",
             "body": b"Internal Server Error",
             "more_body": False,
         }
-        await self.send(response_body_event)
+        try:
+            await self.send(response_start_event)
+            await self.send(response_body_event)
+        except ClientDisconnected:
+            # The stream may be reset while the response is draining for flow
+            # control; sending the error is best-effort, so give up silently.
+            pass
 
     # ASGI interface
     async def send(self, message: ASGISendEvent) -> None:
@@ -487,7 +502,7 @@ class RequestResponseCycle:
             await self.flow.drain()
 
         if self.disconnected:
-            return
+            raise ClientDisconnected
 
         if message["type"] == "http.response.early_hint" and not self.response_started:
             hint_headers = [(b"link", link) for link in message["links"]]
