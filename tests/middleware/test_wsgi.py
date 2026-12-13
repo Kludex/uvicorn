@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import io
 import sys
-import time
+import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
 
 import a2wsgi
@@ -117,23 +118,24 @@ async def test_wsgi_exc_info(wsgi_middleware: Callable) -> None:
 async def test_wsgi_stops_producing_after_client_disconnect() -> None:
     pulled = 0
     sent: list[ASGISendEvent] = []
+    send_failed = threading.Event()
 
     def endless_stream(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
         nonlocal pulled
         start_response("200 OK", [("Content-Type", "text/plain")], None)
-        deadline = time.monotonic() + 5
         while pulled < 1000:
             pulled += 1
             yield b"chunk"
             # Hold back until the failed send has been seen, so the next chunk is pulled after it.
-            while not responder.disconnected and time.monotonic() < deadline:
-                time.sleep(0.001)
+            send_failed.wait(5)
 
     async def receive() -> HTTPRequestEvent:
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(message: ASGISendEvent) -> None:
         if message["type"] == "http.response.body":
+            # Runs once the sender has handled the error below and marked the responder disconnected.
+            asyncio.get_running_loop().call_soon(send_failed.set)
             raise OSError("client disconnected")
         sent.append(message)
 
