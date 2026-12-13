@@ -109,6 +109,9 @@ class HttpToolsProtocol(asyncio.Protocol):
         self.headers: list[tuple[bytes, bytes]] = None  # type: ignore[assignment]
         self.expect_100_continue = False
         self.cycle: RequestResponseCycle = None  # type: ignore[assignment]
+        # The cycle whose ASGI task is running; differs from self.cycle while
+        # a pipelined request is queued behind it.
+        self.active_cycle: RequestResponseCycle | None = None
 
     # Protocol interface
     def connection_made(  # type: ignore[override]
@@ -135,10 +138,12 @@ class HttpToolsProtocol(asyncio.Protocol):
             prefix = "%s:%d - " % self.client if self.client else ""
             self.logger.log(TRACE_LOG_LEVEL, "%sHTTP connection lost", prefix)
 
-        if self.cycle and not self.cycle.response_complete:
-            self.cycle.disconnected = True
         if self.cycle is not None:
-            self.cycle.message_event.set()
+            active_cycle = self.active_cycle or self.cycle
+            for cycle in {active_cycle, self.cycle, *(cycle for cycle, _ in self.pipeline)}:
+                if not cycle.response_complete:
+                    cycle.disconnected = True
+                cycle.message_event.set()
         if self.flow is not None:
             self.flow.resume_writing()
         if exc is None:
@@ -314,6 +319,7 @@ class HttpToolsProtocol(asyncio.Protocol):
             self.pipeline.appendleft((self.cycle, app))
 
     def _start_asgi_task(self, cycle: RequestResponseCycle, app: ASGI3Application) -> None:
+        self.active_cycle = cycle
         if self.config.reset_contextvars:
             # Opt-in workaround for https://github.com/python/cpython/issues/140947:
             # asyncio can leak context vars between tasks. Hides context set in the

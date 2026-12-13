@@ -801,6 +801,34 @@ async def test_disconnect_on_send(http_protocol_cls: type[HTTPProtocol]) -> None
     assert got_disconnected
 
 
+async def test_disconnect_on_send_with_pipelined_request(http_protocol_cls: type[HTTPProtocol]) -> None:
+    """A response still streaming when a pipelined request queues behind it also sees the disconnect."""
+    first_chunk_sent = asyncio.Event()
+    resume = asyncio.Event()
+    got_disconnected = False
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        nonlocal got_disconnected
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"first", "more_body": True})
+        first_chunk_sent.set()
+        await resume.wait()
+        try:
+            await send({"type": "http.response.body", "body": b"second", "more_body": False})
+        except ClientDisconnected:
+            got_disconnected = True
+
+    protocol = get_connected_protocol(app, http_protocol_cls)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    task = asyncio.create_task(protocol.loop.run_one())
+    await first_chunk_sent.wait()
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    protocol.connection_lost(None)
+    resume.set()
+    await task
+    assert got_disconnected
+
+
 async def test_uncaught_disconnect_on_send_is_not_an_error(
     caplog: pytest.LogCaptureFixture, http_protocol_cls: type[HTTPProtocol]
 ) -> None:
