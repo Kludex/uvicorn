@@ -117,17 +117,28 @@ async def test_wsgi_exc_info(wsgi_middleware: Callable) -> None:
 @pytest.mark.anyio
 async def test_wsgi_stops_producing_after_client_disconnect() -> None:
     pulled = 0
+    closed = False
     sent: list[ASGISendEvent] = []
     send_failed = threading.Event()
 
-    def endless_stream(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
-        nonlocal pulled
+    def stream(start_response: StartResponse) -> Iterator[bytes]:
+        nonlocal pulled, closed
         start_response("200 OK", [("Content-Type", "text/plain")], None)
-        while pulled < 1000:
-            pulled += 1
-            yield b"chunk"
-            # Hold back until the failed send has been seen, so the next chunk is pulled after it.
-            send_failed.wait(5)
+        try:
+            while pulled < 1000:
+                pulled += 1
+                yield b"chunk"
+                # Hold back until the failed send has been seen, so the next chunk is pulled after it.
+                send_failed.wait(5)
+        finally:
+            closed = True
+
+    retained: list[Iterator[bytes]] = []
+
+    def endless_stream(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
+        # Hold a reference, so only an explicit close() runs the generator's cleanup.
+        retained.append(stream(start_response))
+        return retained[0]
 
     async def receive() -> HTTPRequestEvent:
         return {"type": "http.request", "body": b"", "more_body": False}
@@ -161,6 +172,7 @@ async def test_wsgi_stops_producing_after_client_disconnect() -> None:
     assert [message["type"] for message in sent] == ["http.response.start"]
     assert responder.disconnected
     assert pulled == 2
+    assert closed
     assert not responder.send_queue
 
 

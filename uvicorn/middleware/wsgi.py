@@ -183,24 +183,31 @@ class WSGIResponder:
             self.loop.call_soon_threadsafe(self.send_event.set)
 
     def wsgi(self, environ: Environ, start_response: StartResponse) -> None:
-        for chunk in self.app(environ, start_response):  # type: ignore
-            if self.disconnected:
-                break
-            response_body: HTTPResponseBodyEvent = {
-                "type": "http.response.body",
-                "body": chunk,
-                "more_body": True,
-            }
-            self.send_queue.append(response_body)
-            self.loop.call_soon_threadsafe(self.send_event.set)
+        iterable = self.app(environ, start_response)
+        try:
+            for chunk in iterable:  # type: ignore[union-attr]
+                if self.disconnected:
+                    break
+                response_body: HTTPResponseBodyEvent = {
+                    "type": "http.response.body",
+                    "body": chunk,
+                    "more_body": True,
+                }
+                self.send_queue.append(response_body)
+                self.loop.call_soon_threadsafe(self.send_event.set)
 
-        empty_body: HTTPResponseBodyEvent = {
-            "type": "http.response.body",
-            "body": b"",
-            "more_body": False,
-        }
-        self.send_queue.append(empty_body)
-        self.loop.call_soon_threadsafe(self.send_event.set)
+            empty_body: HTTPResponseBodyEvent = {
+                "type": "http.response.body",
+                "body": b"",
+                "more_body": False,
+            }
+            self.send_queue.append(empty_body)
+            self.loop.call_soon_threadsafe(self.send_event.set)
+        finally:
+            # PEP 3333: the server must close the iterable, even when it stops early.
+            close = getattr(iterable, "close", None)
+            if close is not None:
+                close()
 
 
 try:
