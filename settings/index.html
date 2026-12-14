@@ -1365,6 +1365,7 @@ to <a href="https://github.com/abersheeran/a2wsgi">a2wsgi</a> (<code>pip install
 <ul>
 <li><code>--timeout-keep-alive &lt;int&gt;</code> - Close Keep-Alive connections if no new data is received within this timeout (in seconds). <strong>Default:</strong> <em>5</em>.</li>
 <li><code>--timeout-graceful-shutdown &lt;int&gt;</code> - Maximum number of seconds to wait for graceful shutdown. After this timeout, the server will start terminating requests.</li>
+<li><code>--timeout-lame-duck &lt;int&gt;</code> - Number of seconds to keep accepting connections at shutdown, before the graceful shutdown starts. Meanwhile, HTTP/1.1 connections close after their next response, and HTTP/2 connections get <code>GOAWAY</code>. See <a href="../server-behavior/#lame-duck">Lame duck</a>. <strong>Default:</strong> <em>0</em>.</li>
 </ul>
 
 

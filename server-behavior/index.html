@@ -591,6 +591,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Graceful Process Shutdown">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#lame-duck" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lame duck
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1275,6 +1292,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Graceful Process Shutdown">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#lame-duck" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lame duck
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1399,6 +1433,22 @@ message with a status code of <code>200 OK</code>, and then an exception is rais
 <li>Wait for any background tasks to run to completion, such as occurs when the ASGI application has sent the HTTP response, but the asyncio task has not yet run to completion.</li>
 </ul>
 <p>Uvicorn handles process shutdown gracefully, ensuring that connections are properly finalized, and all tasks have run to completion. During a shutdown period Uvicorn will ensure that responses and tasks must still complete within the configured timeout periods.</p>
+<h3 id="lame-duck">Lame duck<a class="headerlink" href="#lame-duck" title="Permanent link">&para;</a></h3>
+<p>A load balancer takes a few seconds to notice that a server is stopping. Requests it sends in that time to a server that has stopped listening fail. Clients that hold keep-alive connections also keep sending requests on them until the server closes them.</p>
+<p>With <code>--timeout-lame-duck</code>, a shutdown starts with a lame duck period of that many seconds:</p>
+<div class="highlight"><pre><span></span><code>uvicorn<span class="w"> </span>main:app<span class="w"> </span>--timeout-lame-duck<span class="w"> </span><span class="m">5</span><span class="w"> </span>--timeout-graceful-shutdown<span class="w"> </span><span class="m">10</span>
+</code></pre></div>
+<p>During the lame duck, Uvicorn keeps accepting connections and serving requests, but asks every client to move to a new connection:</p>
+<ul>
+<li>On HTTP/1.1, the next response on each connection carries <code>Connection: close</code>, and the connection closes once it is sent. A response that already started when the lame duck began completes as usual, and the response after it closes the connection. A connection opened during the lame duck serves one request.</li>
+<li>On HTTP/2, Uvicorn sends <code>GOAWAY</code> to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if no request arrives first, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.</li>
+<li>A WebSocket stays open until the graceful shutdown closes it.</li>
+</ul>
+<p>After the lame duck, Uvicorn stops listening and the graceful shutdown runs as usual, bounded by <code>--timeout-graceful-shutdown</code>. A second <code>Ctrl+C</code> ends the lame duck at once.</p>
+<div class="admonition tip">
+<p class="admonition-title">Fail the readiness probe during the lame duck</p>
+<p>Uvicorn does not know which endpoint your load balancer probes. Make it return an error once shutdown starts, so the load balancer stops sending new connections while Uvicorn still serves the ones it has.</p>
+</div>
 <hr />
 <h2 id="http-pipelining">HTTP Pipelining<a class="headerlink" href="#http-pipelining" title="Permanent link">&para;</a></h2>
 <p>HTTP/1.1 provides support for sending multiple requests on a single connection, before having received each corresponding response. Servers are required to support HTTP pipelining, but it is now generally accepted to lead to implementation issues. It is not enabled on browsers, and may not necessarily be enabled on any proxies that the HTTP request passes through.</p>
