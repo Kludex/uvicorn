@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import logging.config
@@ -186,6 +187,23 @@ def _normalize_dirs(dirs: list[str] | str | None) -> list[str]:
     if isinstance(dirs, str):
         return [dirs]
     return list(set(dirs))
+
+
+def _is_app_callable(app: Any, interface: InterfaceType) -> bool:
+    if not callable(app):
+        return False
+    if inspect.isclass(app) and interface != "wsgi" and not hasattr(app, "__await__"):
+        return False
+    try:
+        signature = inspect.signature(app)
+    except ValueError:
+        return True
+    expected_args = 2 if interface == "wsgi" else 3
+    try:
+        signature.bind(*((None,) * expected_args))
+    except TypeError:
+        return False
+    return True
 
 
 class Config:
@@ -508,8 +526,12 @@ class Config:
         try:
             self.loaded_app = self.loaded_app()
         except TypeError as exc:
+            has_inner_tb = exc.__traceback__ is not None and exc.__traceback__.tb_next is not None
             if self.factory:
-                logger.error("Error loading ASGI app factory: %s", exc)
+                logger.error("Error loading ASGI app factory: %s", exc, exc_info=exc if has_inner_tb else None)
+                sys.exit(STARTUP_FAILURE)
+            if has_inner_tb or not _is_app_callable(self.loaded_app, self.interface):
+                logger.error("Error loading ASGI app: %s", exc, exc_info=exc if has_inner_tb else None)
                 sys.exit(STARTUP_FAILURE)
         else:
             if not self.factory:

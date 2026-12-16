@@ -20,7 +20,7 @@ from pytest_mock import MockerFixture
 from tests.custom_loop_utils import CustomLoop
 from tests.utils import as_cwd, get_asyncio_default_loop_per_os
 from uvicorn._types import ASGIApplication, ASGIReceiveCallable, ASGISendCallable, Environ, Scope, StartResponse
-from uvicorn.config import Config, LoopFactoryType, UvicornDeprecationWarning
+from uvicorn.config import STARTUP_FAILURE, Config, LoopFactoryType, UvicornDeprecationWarning
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from uvicorn.middleware.wsgi import WSGIMiddleware
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -257,6 +257,74 @@ def test_app_factory(caplog: pytest.LogCaptureFixture) -> None:
     config = Config(app=asgi_app, factory=True)
     with pytest.raises(SystemExit):
         config.load()
+
+
+def test_app_factory_internal_type_error(caplog: pytest.LogCaptureFixture) -> None:
+    def create_app() -> ASGIApplication:
+        raise TypeError("broken factory")
+
+    config = Config(app=create_app)
+    with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc_info:
+        config.load()
+    assert exc_info.value.code == STARTUP_FAILURE
+    assert any("broken factory" in record.message and record.exc_info for record in caplog.records)
+
+
+def test_app_invalid_callables_fail_at_startup(caplog: pytest.LogCaptureFixture) -> None:
+    def factory_with_arg(env: str) -> ASGIApplication:
+        return asgi_app  # pragma: nocover
+
+    class ClassWithArg:
+        def __init__(self, settings: Any) -> None:
+            self.settings = settings  # pragma: nocover
+
+    class PlainThreeArgClass:
+        def __init__(self, a: Any, b: Any, c: Any) -> None:
+            pass  # pragma: nocover
+
+    for bad_app in (factory_with_arg, ClassWithArg, PlainThreeArgClass, 123):
+        caplog.clear()
+        config = Config(app=bad_app)  # type: ignore[arg-type]
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc_info:
+            config.load()
+        assert exc_info.value.code == STARTUP_FAILURE
+        assert any("Error loading ASGI app:" in record.message and not record.exc_info for record in caplog.records)
+
+
+def test_app_uninspectable_signature_loads() -> None:
+    class UninspectableApp:
+        @property
+        def __signature__(self) -> Any:
+            raise ValueError("no signature")
+
+        async def __call__(self, scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+            pass  # pragma: nocover
+
+    app = UninspectableApp()
+    config = Config(app=app, proxy_headers=False)
+    config.load()
+    assert config.loaded_app is app
+
+
+def test_app_awaitable_class_and_wsgi_class_load() -> None:
+    class AwaitableASGIApp:
+        def __init__(self, scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+            pass  # pragma: nocover
+
+        def __await__(self) -> Any:
+            pass  # pragma: nocover
+
+    class WSGIClassApp:
+        def __init__(self, environ: Environ, start_response: StartResponse) -> None:
+            pass  # pragma: nocover
+
+    asgi_config = Config(app=AwaitableASGIApp, proxy_headers=False)
+    asgi_config.load()
+    assert asgi_config.loaded_app is AwaitableASGIApp
+
+    wsgi_config = Config(app=WSGIClassApp, interface="wsgi", proxy_headers=False)
+    wsgi_config.load()
+    assert isinstance(wsgi_config.loaded_app, WSGIMiddleware)
 
 
 def test_concrete_http_class() -> None:
