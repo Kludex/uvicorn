@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import configparser
+import functools
 import io
 import json
 import logging
@@ -267,7 +268,32 @@ def test_app_factory_internal_type_error(caplog: pytest.LogCaptureFixture) -> No
     with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc_info:
         config.load()
     assert exc_info.value.code == STARTUP_FAILURE
-    assert any("Error loading ASGI app factory: broken factory" in record.message for record in caplog.records)
+    assert any(
+        "Error loading ASGI app factory: broken factory" in record.message and record.exc_info
+        for record in caplog.records
+    )
+
+
+def test_app_forwarding_decorator_preserved() -> None:
+    @functools.wraps(asgi_app)
+    def wrapped_with_wraps(*args: Any, **kwargs: Any) -> Any:
+        return asgi_app(*args, **kwargs)
+
+    def wrapped_plain(*args: Any, **kwargs: Any) -> Any:
+        return asgi_app(*args, **kwargs)
+
+    class UninspectableWrapper:
+        @property
+        def __signature__(self) -> Any:
+            raise ValueError("no signature")
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return asgi_app(*args, **kwargs)
+
+    for app in (wrapped_with_wraps, wrapped_plain, UninspectableWrapper()):
+        config = Config(app=app, proxy_headers=False)
+        config.load()
+        assert config.loaded_app is app
 
 
 def test_concrete_http_class() -> None:

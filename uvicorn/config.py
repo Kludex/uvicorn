@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import logging.config
@@ -508,9 +509,22 @@ class Config:
         try:
             self.loaded_app = self.loaded_app()
         except TypeError as exc:
-            if self.factory or (exc.__traceback__ is not None and exc.__traceback__.tb_next is not None):
-                logger.error("Error loading ASGI app factory: %s", exc)
+            has_inner_tb = exc.__traceback__ is not None and exc.__traceback__.tb_next is not None
+            if self.factory:
+                logger.error("Error loading ASGI app factory: %s", exc, exc_info=exc if has_inner_tb else None)
                 sys.exit(STARTUP_FAILURE)
+            if has_inner_tb:
+                try:
+                    params = inspect.signature(self.loaded_app).parameters.values()
+                except ValueError:
+                    pass
+                else:
+                    if all(
+                        p.default is not inspect.Parameter.empty or p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in params
+                    ):
+                        logger.error("Error loading ASGI app factory: %s", exc, exc_info=exc)
+                        sys.exit(STARTUP_FAILURE)
         else:
             if not self.factory:
                 logger.warning(
