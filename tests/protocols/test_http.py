@@ -1049,29 +1049,11 @@ async def asgi3app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCal
     pass
 
 
-def asgi2app(scope: Scope):
-    async def asgi(receive: ASGIReceiveCallable, send: ASGISendCallable):
-        pass
-
-    return asgi
-
-
-@pytest.mark.parametrize(
-    "asgi2or3_app, expected_scopes",
-    [
-        (asgi3app, {"version": "3.0", "spec_version": "2.3"}),
-        (asgi2app, {"version": "2.0", "spec_version": "2.3"}),
-    ],
-)
-async def test_scopes(
-    asgi2or3_app: ASGIApplication,
-    expected_scopes: dict[str, str],
-    http_protocol_cls: type[HTTPProtocol],
-):
-    protocol = get_connected_protocol(asgi2or3_app, http_protocol_cls)
+async def test_scopes(http_protocol_cls: type[HTTPProtocol]):
+    protocol = get_connected_protocol(asgi3app, http_protocol_cls)
     protocol.data_received(SIMPLE_GET_REQUEST)
     await protocol.loop.run_one()
-    assert expected_scopes == protocol.scope.get("asgi")
+    assert {"version": "3.0", "spec_version": "2.3"} == protocol.scope.get("asgi")
 
 
 @pytest.mark.parametrize(

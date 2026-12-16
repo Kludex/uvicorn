@@ -87,8 +87,8 @@ async def wsresponse(url: str):
 
 
 async def test_invalid_upgrade(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int):
-    def app(scope: Scope):
-        return None
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        pass
 
     config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, port=unused_tcp_port)
     async with run_server(config):
@@ -128,8 +128,8 @@ async def test_invalid_upgrade(ws_protocol_cls: WSProtocol, http_protocol_cls: H
 async def test_unparseable_upgrade_closes_connection(
     http_protocol_cls: HTTPProtocol, unused_tcp_port: int, header: bytes, status_line: bytes
 ):
-    def app(scope: Scope):
-        return None  # pragma: no cover
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        pass
 
     config = Config(app=app, ws=WebSocketsSansIOProtocol, http=http_protocol_cls, port=unused_tcp_port)
     async with run_server(config):
