@@ -8,8 +8,9 @@ uvicorn main:app --loop <auto|asyncio|uvloop|zuvloop>
 
 By default, Uvicorn uses `--loop auto`, which automatically selects:
 
-1. **uvloop** - If [uvloop](https://github.com/MagicStack/uvloop) is installed, Uvicorn will use it for maximum performance
-2. **asyncio** - If uvloop is not available, Uvicorn falls back to Python's built-in asyncio event loop
+1. **zuvloop** - If [zuvloop](https://zuvloop.marcelotryle.com/) is installed, Uvicorn will use it
+2. **uvloop** - If zuvloop is not available and [uvloop](https://github.com/MagicStack/uvloop) is installed, Uvicorn will use it
+3. **asyncio** - If neither is available, Uvicorn falls back to Python's built-in asyncio event loop
 
 Since `uvloop` is not compatible with Windows or PyPy, it is not available on these platforms.
 
@@ -43,13 +44,13 @@ Install `zuvloop` separately:
     uv add zuvloop
     ```
 
-Then select it explicitly:
+When `zuvloop` is installed, `--loop auto` selects it automatically. You can also select it explicitly:
 
 ```bash
 uvicorn main:app --loop zuvloop
 ```
 
-Uvicorn does not include `zuvloop` in the `standard` extra or select it with `--loop auto`.
+Uvicorn does not include `zuvloop` in the `standard` extra.
 
 ## Custom Event Loop
 
