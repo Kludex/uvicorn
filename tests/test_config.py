@@ -235,7 +235,7 @@ def test_app_unimportable_other(caplog: pytest.LogCaptureFixture) -> None:
     )
 
 
-def test_app_factory(caplog: pytest.LogCaptureFixture) -> None:
+def test_app_factory() -> None:
     def create_app() -> ASGIApplication:
         return asgi_app
 
@@ -243,15 +243,9 @@ def test_app_factory(caplog: pytest.LogCaptureFixture) -> None:
     config.load()
     assert config.loaded_app is asgi_app
 
-    # Flag not passed. In this case, successfully load the app, but issue a warning
-    # to indicate that an explicit flag is preferred.
-    caplog.clear()
     config = Config(app=create_app, proxy_headers=False)
-    with caplog.at_level(logging.WARNING):
-        config.load()
-    assert config.loaded_app is asgi_app
-    assert len(caplog.records) == 1
-    assert "--factory" in caplog.records[0].message
+    config.load()
+    assert config.loaded_app is create_app
 
     # App not a no-arguments callable.
     config = Config(app=asgi_app, factory=True)
