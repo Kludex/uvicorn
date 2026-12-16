@@ -1013,8 +1013,9 @@
 </code></pre></div>
 <p>By default, Uvicorn uses <code>--http auto</code>, which automatically selects:</p>
 <ol>
-<li><strong>httptools</strong> - If <a href="https://github.com/MagicStack/httptools">httptools</a> is installed, Uvicorn will use it for maximum performance</li>
-<li><strong>h11</strong> - If httptools is not available, Uvicorn falls back to <a href="https://github.com/python-hyper/h11">h11</a></li>
+<li><strong>zttp</strong> - If <a href="https://zttp.marcelotryle.com/">zttp</a> is installed, Uvicorn will use it</li>
+<li><strong>httptools</strong> - If zttp is not available and <a href="https://github.com/MagicStack/httptools">httptools</a> is installed, Uvicorn will use it</li>
+<li><strong>h11</strong> - If neither is available, Uvicorn falls back to <a href="https://github.com/python-hyper/h11">h11</a></li>
 </ol>
 <h2 id="h11">h11<a class="headerlink" href="#h11" title="Permanent link">&para;</a></h2>
 <p><a href="https://github.com/python-hyper/h11">h11</a> is a pure Python HTTP/1.1 implementation. It is a required dependency of Uvicorn, so it is always available, and it is the only implementation compatible with PyPy.</p>

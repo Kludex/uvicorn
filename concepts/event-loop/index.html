@@ -1047,8 +1047,9 @@
 </code></pre></div>
 <p>By default, Uvicorn uses <code>--loop auto</code>, which automatically selects:</p>
 <ol>
-<li><strong>uvloop</strong> - If <a href="https://github.com/MagicStack/uvloop">uvloop</a> is installed, Uvicorn will use it for maximum performance</li>
-<li><strong>asyncio</strong> - If uvloop is not available, Uvicorn falls back to Python's built-in asyncio event loop</li>
+<li><strong>zuvloop</strong> - If <a href="https://zuvloop.marcelotryle.com/">zuvloop</a> is installed, Uvicorn will use it</li>
+<li><strong>uvloop</strong> - If zuvloop is not available and <a href="https://github.com/MagicStack/uvloop">uvloop</a> is installed, Uvicorn will use it</li>
+<li><strong>asyncio</strong> - If neither is available, Uvicorn falls back to Python's built-in asyncio event loop</li>
 </ol>
 <p>Since <code>uvloop</code> is not compatible with Windows or PyPy, it is not available on these platforms.</p>
 <p>On Windows, the asyncio implementation uses the standard <a class="autorefs autorefs-external" href="https://docs.python.org/3/library/asyncio-eventloop.html#asyncio.ProactorEventLoop"><code>ProactorEventLoop</code></a> in single-process mode.
@@ -1080,10 +1081,10 @@ It requires CPython 3.14 or newer.</p>
 </div>
 </div>
 </div>
-<p>Then select it explicitly:</p>
+<p>When <code>zuvloop</code> is installed, <code>--loop auto</code> selects it automatically. You can also select it explicitly:</p>
 <div class="highlight"><pre><span></span><code>uvicorn<span class="w"> </span>main:app<span class="w"> </span>--loop<span class="w"> </span>zuvloop
 </code></pre></div>
-<p>Uvicorn does not include <code>zuvloop</code> in the <code>standard</code> extra or select it with <code>--loop auto</code>.</p>
+<p>Uvicorn does not include <code>zuvloop</code> in the <code>standard</code> extra.</p>
 <h2 id="custom-event-loop">Custom Event Loop<a class="headerlink" href="#custom-event-loop" title="Permanent link">&para;</a></h2>
 <p>You can use custom event loop implementations by specifying a module path and function name using the colon notation:</p>
 <div class="highlight"><pre><span></span><code>uvicorn<span class="w"> </span>main:app<span class="w"> </span>--loop<span class="w"> </span>&lt;module&gt;:&lt;<span class="k">function</span>&gt;
