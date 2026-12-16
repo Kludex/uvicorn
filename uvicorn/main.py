@@ -203,7 +203,7 @@ def _parse_headers(ctx: click.Context, param: click.Parameter, value: tuple[str,
     "--interface",
     type=INTERFACE_CHOICES,
     default="auto",
-    help="Select ASGI3, ASGI2, or WSGI as the application interface.",
+    help="Select ASGI3 or WSGI as the application interface.",
     show_default=True,
 )
 @click.option(

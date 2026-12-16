@@ -105,9 +105,9 @@ Using Uvicorn with watchfiles will enable the following options (which are other
 
 ## Application Interface
 
-* `--interface <str>` - Select ASGI3, ASGI2, or WSGI as the application interface.
+* `--interface <str>` - Select ASGI3 or WSGI as the application interface.
 Note that WSGI mode always disables WebSocket support, as it is not supported by the WSGI interface.
-**Options:** *'auto', 'asgi3', 'asgi2', 'wsgi'.* **Default:** *'auto'*.
+**Options:** *'auto', 'asgi3', 'wsgi'.* **Default:** *'auto'*.
 
 !!! warning
     Uvicorn's native WSGI implementation is deprecated, you should switch

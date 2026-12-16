@@ -7,10 +7,10 @@ import logging
 import os
 import socket
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
-from typing import IO, Any, Literal
+from typing import IO, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -304,18 +304,11 @@ def test_ssl_config_combined(tls_certificate_key_and_chain_path: str) -> None:
     assert config.is_ssl is True
 
 
-def asgi2_app(scope: Scope) -> Callable:
-    async def asgi(receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:  # pragma: nocover
-        pass
-
-    return asgi  # pragma: nocover
-
-
-@pytest.mark.parametrize("app, expected_interface", [(asgi_app, "3.0"), (asgi2_app, "2.0")])
-def test_asgi_version(app: ASGIApplication, expected_interface: Literal["2.0", "3.0"]) -> None:
-    config = Config(app=app)
+def test_asgi_version() -> None:
+    config = Config(app=asgi_app)
     config.load()
-    assert config.asgi_version == expected_interface
+    assert config.interface == "asgi3"
+    assert config.asgi_version == "3.0"
 
 
 @pytest.mark.parametrize(
