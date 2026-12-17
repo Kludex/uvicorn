@@ -505,17 +505,12 @@ class Config:
 
         self.loaded_app = self.load_app()
 
-        try:
-            self.loaded_app = self.loaded_app()
-        except TypeError as exc:
-            if self.factory:
+        if self.factory:
+            try:
+                self.loaded_app = self.loaded_app()
+            except TypeError as exc:
                 logger.error("Error loading ASGI app factory: %s", exc)
                 sys.exit(STARTUP_FAILURE)
-        else:
-            if not self.factory:
-                logger.warning(
-                    "ASGI app factory detected. Using it, but please consider setting the --factory flag explicitly."
-                )
 
         if self.interface == "auto":
             self.interface = "asgi3"
