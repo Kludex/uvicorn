@@ -15,12 +15,12 @@ jobs:
     name: Run benchmarks
     runs-on: ubuntu-latest
     steps:
-      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+      - uses: "actions/checkout@v7.0.1"
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
@@ -30,7 +30,7 @@ jobs:
         shell: bash
 
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        uses: CodSpeedHQ/action@v5.8.0
         with:
           mode: instrumentation
           run: uv run pytest tests/benchmarks/ --codspeed -n 0
