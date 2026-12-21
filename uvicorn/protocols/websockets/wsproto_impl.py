@@ -195,7 +195,9 @@ class WSProtocol(asyncio.Protocol):
         """
         Called by the transport when the write buffer exceeds the high water mark.
         """
-        self.writable.clear()  # pragma: full coverage
+        # Once disconnected, `writable` stays set, so a send() raises at once and does not wait for a drain.
+        if not self.disconnected:
+            self.writable.clear()  # pragma: full coverage
 
     def resume_writing(self) -> None:
         """

@@ -2015,6 +2015,34 @@ async def test_shutdown_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_p
         assert connection.awaiting_close_reply
 
 
+async def test_send_after_shutdown_does_not_wait_for_a_paused_transport(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that a send after shutdown raises at once when the close frame write pauses the transport."""
+    accepted = asyncio.Event()
+    send_requested = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await send_requested.wait()
+        try:
+            await send({"type": "websocket.send", "text": "x"})
+        except OSError:
+            send_failed.set()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        connection.pause_writing()
+        send_requested.set()
+        await asyncio.wait_for(send_failed.wait(), timeout=1)
+        assert connection.awaiting_close_reply
+
+
 async def test_connection_lost_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
     """Test that connection loss releases a send blocked on backpressure."""
     accepted = asyncio.Event()
