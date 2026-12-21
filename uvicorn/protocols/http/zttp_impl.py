@@ -48,6 +48,7 @@ class ZttpProtocol(asyncio.Protocol):
         self.conn = zttp.Connection(zttp.SERVER)
         self.ws_protocol_class = config.ws_protocol_class
         self.root_path = config.root_path
+        self.root_path_bytes = config.root_path.encode("ascii")
         self.asgi_version = config.asgi_version
         self.limit_concurrency = config.limit_concurrency
         self.app_state = app_state
@@ -82,6 +83,8 @@ class ZttpProtocol(asyncio.Protocol):
         self, transport: asyncio.Transport
     ) -> None:
         self.connections.add(self)
+        if self.server_state.lame_duck:
+            self.deadline = time.monotonic()
 
         self.transport = transport
         self.flow = FlowControl(transport)
@@ -163,7 +166,7 @@ class ZttpProtocol(asyncio.Protocol):
                 if "%" in path:
                     path = unquote(path)
                 full_path = self.root_path + path
-                full_raw_path = self.root_path.encode("ascii") + event.path
+                full_raw_path = self.root_path_bytes + event.path
                 self.scope = {
                     "type": "http",
                     "asgi": {"version": self.asgi_version, "spec_version": "2.3"},
@@ -293,6 +296,14 @@ class ZttpProtocol(asyncio.Protocol):
                 self.handle_events(self.conn.next_event())
             except zttp.RemoteProtocolError:  # pragma: no cover
                 self.handle_remote_protocol_error()
+
+    def retire(self, within: float) -> None:
+        """
+        Called by the server when a lame duck begins: the next response closes the connection.
+        """
+        self.deadline = time.monotonic()
+        if self.cycle is not None and not self.cycle.response_started:
+            self.cycle.keep_alive = False
 
     def shutdown(self) -> None:
         """
@@ -502,14 +513,12 @@ class RequestResponseCycle:
             elif self.chunked_encoding:
                 if body:
                     self.conn.send_data(body)
-                    self.transport.write(self.conn.data_to_send())
             else:
                 if len(body) > self.expected_content_length:
                     raise RuntimeError("Response content longer than Content-Length")
                 self.expected_content_length -= len(body)
                 if body:
                     self.conn.send_data(body)
-                    self.transport.write(self.conn.data_to_send())
 
             # Handle response completion
             if not more_body:
@@ -518,7 +527,9 @@ class RequestResponseCycle:
                 self.response_complete = True
                 self.message_event.set()
                 self.conn.end_message()
-                self.transport.write(self.conn.data_to_send())
+
+            if data := self.conn.data_to_send():
+                self.transport.write(data)
 
         else:
             # Response already sent

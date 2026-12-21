@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import types
 from collections.abc import Awaitable, Callable, Iterable, MutableMapping
-from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 # WSGI
 Environ = MutableMapping[str, Any]
@@ -44,7 +44,7 @@ WSGIApp = Callable[[Environ, StartResponse], Iterable[bytes] | BaseException]
 # ASGI
 class ASGIVersions(TypedDict):
     spec_version: str
-    version: Literal["2.0"] | Literal["3.0"]
+    version: Literal["3.0"]
 
 
 class HTTPScope(TypedDict):
@@ -263,12 +263,5 @@ ASGIReceiveCallable = Callable[[], Awaitable[ASGIReceiveEvent]]
 ASGISendCallable = Callable[[ASGISendEvent], Awaitable[None]]
 
 
-class ASGI2Protocol(Protocol):
-    def __init__(self, scope: Scope) -> None: ...  # pragma: no cover
-
-    async def __call__(self, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None: ...  # pragma: no cover
-
-
-ASGI2Application = type[ASGI2Protocol]
 ASGI3Application = Callable[[Scope, ASGIReceiveCallable, ASGISendCallable], Awaitable[None]]
-ASGIApplication = ASGI2Application | ASGI3Application
+ASGIApplication = ASGI3Application

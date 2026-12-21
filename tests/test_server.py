@@ -7,14 +7,14 @@ import json
 import logging
 import signal
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import AbstractContextManager
 
 import httpx2
 import pytest
 
 from tests.protocols.test_http import SIMPLE_GET_REQUEST
-from tests.utils import run_server
+from tests.utils import run_lame_duck_server, run_server, start_lame_duck
 from uvicorn._types import ASGIApplication, ASGIReceiveCallable, ASGISendCallable, Scope
 from uvicorn.config import STARTUP_FAILURE, Config
 from uvicorn.protocols.http.flow_control import HIGH_WATER_LIMIT
@@ -276,3 +276,123 @@ async def test_reset_contextvars_asyncio(
     ) as extract_json_body:
         assert await extract_json_body(large_request) == {}
         assert await extract_json_body(SIMPLE_GET_REQUEST) == {}
+
+
+@contextlib.asynccontextmanager
+async def _connect(port: int) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        yield reader, writer
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _get(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes:
+    writer.write(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    head = await reader.readuntil(b"\r\n\r\n")
+    assert await reader.readexactly(2) == b"ok"
+    return head.lower()
+
+
+async def ok_app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+    await send({"type": "http.response.body", "body": b"ok"})
+
+
+async def test_lame_duck_closes_idle_connection_after_its_next_response(
+    http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
+):
+    config = Config(app=ok_app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    async with run_lame_duck_server(config) as server, _connect(unused_tcp_port) as (reader, writer):
+        assert b"connection: close" not in await _get(reader, writer)
+
+        await start_lame_duck(server)
+
+        assert b"connection: close" in await _get(reader, writer)
+        assert await reader.read() == b""
+
+
+async def test_lame_duck_closes_connection_after_in_flight_response(
+    http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
+):
+    received = asyncio.Event()
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        received.set()
+        await release.wait()
+        await ok_app(scope, receive, send)
+
+    config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    async with run_lame_duck_server(config) as server, _connect(unused_tcp_port) as (reader, writer):
+        writer.write(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+        await received.wait()
+        await start_lame_duck(server)
+        release.set()
+
+        assert b"connection: close" in (await reader.readuntil(b"\r\n\r\n")).lower()
+        assert await reader.read() == b"ok"
+
+
+async def test_lame_duck_lets_started_response_finish_and_closes_after_the_next(
+    http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
+):
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        await release.wait()
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    config = Config(app=app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    async with run_lame_duck_server(config) as server, _connect(unused_tcp_port) as (reader, writer):
+        writer.write(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+        assert b"connection: close" not in (await reader.readuntil(b"\r\n\r\n")).lower()
+        await start_lame_duck(server)
+        release.set()
+        assert await reader.readexactly(2) == b"ok"
+
+        assert b"connection: close" in await _get(reader, writer)
+        assert await reader.read() == b""
+
+
+async def test_lame_duck_accepts_new_connections_for_one_request(
+    http_protocol_cls: type[H11Protocol | HttpToolsProtocol], unused_tcp_port: int
+):
+    config = Config(app=ok_app, http=http_protocol_cls, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    async with run_lame_duck_server(config) as server:
+        await start_lame_duck(server)
+
+        async with _connect(unused_tcp_port) as (reader, writer):
+            assert b"connection: close" in await _get(reader, writer)
+            assert await reader.read() == b""
+
+
+async def test_lame_duck_keeps_notifying_the_worker(unused_tcp_port: int):
+    notified = asyncio.Event()
+
+    async def notify() -> None:
+        notified.set()
+
+    config = Config(
+        app=ok_app,
+        lifespan="off",
+        port=unused_tcp_port,
+        timeout_lame_duck=60,
+        callback_notify=notify,
+        timeout_notify=0,
+    )
+    async with run_lame_duck_server(config) as server:
+        await start_lame_duck(server)
+        notified.clear()
+        await notified.wait()
+
+
+async def test_force_exit_skips_the_rest_of_the_lame_duck(unused_tcp_port: int):
+    config = Config(app=ok_app, lifespan="off", port=unused_tcp_port, timeout_lame_duck=60)
+    async with run_lame_duck_server(config) as server:
+        await start_lame_duck(server)
+
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", unused_tcp_port)

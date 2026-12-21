@@ -105,9 +105,9 @@ Using Uvicorn with watchfiles will enable the following options (which are other
 
 ## Application Interface
 
-* `--interface <str>` - Select ASGI3, ASGI2, or WSGI as the application interface.
+* `--interface <str>` - Select ASGI3 or WSGI as the application interface.
 Note that WSGI mode always disables WebSocket support, as it is not supported by the WSGI interface.
-**Options:** *'auto', 'asgi3', 'asgi2', 'wsgi'.* **Default:** *'auto'*.
+**Options:** *'auto', 'asgi3', 'wsgi'.* **Default:** *'auto'*.
 
 !!! warning
     Uvicorn's native WSGI implementation is deprecated, you should switch
@@ -153,3 +153,4 @@ For advanced TLS scenarios that the flags above don't cover (e.g., mutual TLS, c
 
 * `--timeout-keep-alive <int>` - Close Keep-Alive connections if no new data is received within this timeout (in seconds). **Default:** *5*.
 * `--timeout-graceful-shutdown <int>` - Maximum number of seconds to wait for graceful shutdown. After this timeout, the server will start terminating requests.
+* `--timeout-lame-duck <int>` - Number of seconds to keep accepting connections at shutdown, before the graceful shutdown starts. Meanwhile, HTTP/1.1 connections close after their next response, and HTTP/2 connections get `GOAWAY`. See [Lame duck](server-behavior.md#lame-duck). **Default:** *0*.

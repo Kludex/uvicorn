@@ -8,8 +8,9 @@ uvicorn main:app --http <auto|h11|httptools|zttp>
 
 By default, Uvicorn uses `--http auto`, which automatically selects:
 
-1. **httptools** - If [httptools](https://github.com/MagicStack/httptools) is installed, Uvicorn will use it for maximum performance
-2. **h11** - If httptools is not available, Uvicorn falls back to [h11](https://github.com/python-hyper/h11)
+1. **zttp** - If [zttp](https://zttp.marcelotryle.com/) is installed, Uvicorn will use it
+2. **httptools** - If zttp is not available and [httptools](https://github.com/MagicStack/httptools) is installed, Uvicorn will use it
+3. **h11** - If neither is available, Uvicorn falls back to [h11](https://github.com/python-hyper/h11)
 
 ## h11
 
