@@ -85,7 +85,6 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.disconnected = False
         self.close_timer: TimerHandle | None = None
         self.close_timeout = 10.0
-        self.shutdown_close_timeout = 1.0
         self.initial_response: tuple[int, list[tuple[str, str]], bytes] | None = None
 
         extensions = []
@@ -180,31 +179,31 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.stop_keepalive()
         if self.transport.is_closing():
             return
-        wait = self.shutdown_close_timeout
+        wait = 1.0
         if self.config.timeout_graceful_shutdown is not None:
             wait = min(wait, self.config.timeout_graceful_shutdown)
         deadline = self.loop.time() + wait
         if self.close_timer is not None:
             # The application already sent a close frame, so only bring its deadline forward.
-            if self.close_timer.when() <= deadline:
-                return
-            self.close_timer.cancel()
-        elif not self.handshake_complete or self.initial_response is not None:
+            if self.close_timer.when() > deadline:
+                self.close_timer.cancel()
+                self.close_timer = self.loop.call_at(deadline, self.transport.close)
+            return
+        if not self.handshake_complete or self.initial_response is not None:
             self.send_500_response()
             self.transport.close()
             return
-        else:
-            self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
-            self.disconnected = True
-            # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
-            self.writable.set()
-            self.conn.send_close(1012)
-            output = self.conn.data_to_send()
-            self.transport.write(b"".join(output))
-            self.close_sent = True
-            if self.read_paused:
-                self.read_paused = False
-                self.transport.resume_reading()
+        self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        self.disconnected = True
+        # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
+        self.writable.set()
+        self.conn.send_close(1012)
+        output = self.conn.data_to_send()
+        self.transport.write(b"".join(output))
+        self.close_sent = True
+        if self.read_paused:
+            self.read_paused = False
+            self.transport.resume_reading()
         self.close_timer = self.loop.call_at(deadline, self.transport.close)
 
     def data_received(self, data: bytes) -> None:

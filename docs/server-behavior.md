@@ -160,7 +160,7 @@ Uvicorn sends a close frame with code `1012` (Service Restart) to every open Web
 
 Closing the connection right after the close frame can make the client see an abnormal closure (code `1006`) in place of `1012`. The wait lets the client read the code and reconnect. A client that reads its socket answers at once, so the wait only applies to a client that does not answer.
 
-When `--timeout-graceful-shutdown` is shorter than 1 second, it limits the wait. With `--timeout-graceful-shutdown 0`, Uvicorn closes the connection right after the close frame. A second `Ctrl+C` stops waiting for the answers.
+When `--timeout-graceful-shutdown` is shorter than 1 second, it limits the wait. With `--timeout-graceful-shutdown 0`, Uvicorn closes the connection right after the close frame.
 
 A connection that the application already closed is not sent a second close frame. Uvicorn waits for the client's answer within the same limit.
 
