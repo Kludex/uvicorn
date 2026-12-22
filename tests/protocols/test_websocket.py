@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
 
@@ -691,6 +692,64 @@ async def test_send_close_on_server_shutdown(
     assert disconnect_message_before_shutdown == {}
     assert disconnect_message == {"type": "websocket.disconnect", "code": 1012}
     task.cancel()
+
+
+async def test_shutdown_close_handshake_completes_while_the_server_has_unread_data(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    """Test that a client which reads late still completes the closing handshake of a server shutdown.
+
+    A socket closed with unread data sends a TCP RST. The RST breaks the client's close reply,
+    and some kernels also discard the unread close frame, so the client sees an abnormal closure.
+    """
+    shutdown_started = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        await shutdown_started.wait()
+        while (await receive())["type"] != "websocket.disconnect":
+            pass
+
+    loop = asyncio.get_running_loop()
+    client = ClientProtocol(parse_uri(f"ws://127.0.0.1:{unused_tcp_port}/"))
+    sock = socket.socket()
+    sock.setblocking(False)
+
+    async def send_pending() -> None:
+        await loop.sock_sendall(sock, b"".join(client.data_to_send()))
+
+    async def close_handshake() -> None:
+        # Read only after the server's close, so its frames wait in the client's kernel buffer.
+        # A TCP RST from the server makes a read or the close reply raise an OSError here.
+        await asyncio.sleep(0.2)
+        while data := await loop.sock_recv(sock, 65536):
+            client.receive_data(data)
+            await send_pending()
+
+    config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port)
+    async with run_server(config):
+        await loop.sock_connect(sock, ("127.0.0.1", unused_tcp_port))
+        client.send_request(client.connect())
+        await send_pending()
+        client.receive_data(await loop.sock_recv(sock, 65536))
+
+        # The application does not consume the first message, so the server pauses reading.
+        client.send_text(b"first")
+        await send_pending()
+        await asyncio.sleep(0.1)
+        # The second message stays unread in the server's kernel buffer.
+        client.send_text(b"second")
+        await send_pending()
+        await asyncio.sleep(0.1)
+
+        reading = asyncio.create_task(close_handshake())
+        shutdown_started.set()
+
+    await reading
+    sock.close()
+    assert client.close_rcvd is not None
+    assert client.close_rcvd.code == 1012
 
 
 @pytest.mark.parametrize("subprotocol", ["proto1", "proto2"])
