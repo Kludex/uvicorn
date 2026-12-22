@@ -162,7 +162,7 @@ When `--timeout-graceful-shutdown` is set, Uvicorn then keeps the connection ope
 
 Without `--timeout-graceful-shutdown`, Uvicorn closes the connection right after the close frame. So a client that does not read its socket cannot slow down the shutdown.
 
-The deprecated `websockets` implementation uses its own close timeout for the wait.
+The deprecated `websockets` implementation does not wait. It closes the connection right after the close frame.
 
 A connection that the application already closed is not sent a second close frame. Uvicorn waits for the client's answer as described above.
 
