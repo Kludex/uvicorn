@@ -394,8 +394,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         if self.close_sent:
             # The peer echoed our close frame: the closing handshake is complete.
             if self.close_timer is not None:
-                self.close_timer.cancel()
-                self.close_timer = None
+                # Keep the timer: close() waits for buffered output that the peer may never read.
                 self.transport.close()
             return
         if not self.transport.is_closing():

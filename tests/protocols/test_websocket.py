@@ -752,13 +752,15 @@ async def test_shutdown_close_handshake_completes_while_the_server_has_unread_da
     assert client.close_rcvd.code == 1012
 
 
+@pytest.mark.parametrize("peer_sends_close", [False, True])
 async def test_shutdown_ends_a_connection_whose_peer_stopped_reading(
-    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int, peer_sends_close: bool
 ):
     """Test that a shutdown does not wait for a peer that stopped reading to take the buffered output.
 
     `transport.close()` waits until the buffered output is written, so it would keep the connection
-    open, and the shutdown would wait for it without a deadline.
+    open, and the shutdown would wait for it without a deadline. A close frame from the peer does
+    not mean that it read the output.
     """
     sent = asyncio.Event()
 
@@ -769,6 +771,9 @@ async def test_shutdown_ends_a_connection_whose_peer_stopped_reading(
         await send({"type": "websocket.send", "bytes": b"x" * 16_000_000})
         sent.set()
         await receive()  # websocket.disconnect
+        if peer_sends_close:
+            # A masked close frame with code 1000.
+            await loop.sock_sendall(sock, b"\x88\x82\x00\x00\x00\x00\x03\xe8")
 
     loop = asyncio.get_running_loop()
     client = ClientProtocol(parse_uri(f"ws://127.0.0.1:{unused_tcp_port}/"))
@@ -1835,7 +1840,6 @@ async def test_close_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtocol,
 
         connection.reply_to_server_close()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
 
 
 async def test_close_resumes_reads_paused_on_an_unconsumed_message(
@@ -1895,7 +1899,6 @@ async def test_data_frame_and_peer_close_frame_in_one_read(
         connection.reply_to_server_close(flush=False)
         connection.flush()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
 
 
 async def test_ping_while_closing(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
@@ -1985,7 +1988,6 @@ async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtoc
 
         connection.reply_to_server_close()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
 
 
 @pytest.mark.parametrize("timeout_graceful_shutdown, wait", [(None, 1.0), (0, 0.0)])
