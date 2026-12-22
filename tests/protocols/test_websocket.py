@@ -1541,8 +1541,15 @@ class MockWebSocketConnection:
         ws_protocol_cls: WSProtocol,
         http_protocol_cls: HTTPProtocol,
         close_timeout: float = 10.0,
+        timeout_graceful_shutdown: int | None = None,
     ) -> None:
-        config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off")
+        config = Config(
+            app=app,
+            ws=ws_protocol_cls,
+            http=http_protocol_cls,
+            lifespan="off",
+            timeout_graceful_shutdown=timeout_graceful_shutdown,
+        )
         config.load()
         self._server_state = ServerState()
         self._protocol = ws_protocol_cls(config=config, server_state=self._server_state, app_state={})
@@ -1813,7 +1820,9 @@ async def test_connection_lost_cancels_the_pending_close_timer(
 
 async def test_shutdown_while_the_close_reply_is_pending(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
     """Test that server shutdown keeps waiting for the peer close frame, without sending a second one."""
-    async with MockWebSocketConnection(accept_then_close_app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        accept_then_close_app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await connection.app_finished()
         assert not connection.transport_closed
 
@@ -1841,7 +1850,9 @@ async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtoc
         accepted.set()
         await receive()  # websocket.disconnect
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await accepted.wait()
 
         connection.shutdown()
@@ -1857,7 +1868,7 @@ async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtoc
 async def test_shutdown_gives_up_when_the_peer_never_replies(
     ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
 ):
-    """Test that a peer that never echoes the shutdown close frame cannot keep the connection."""
+    """Test that a peer that never echoes the shutdown close frame cannot outlast the graceful timeout."""
     accepted = asyncio.Event()
 
     async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
@@ -1866,7 +1877,9 @@ async def test_shutdown_gives_up_when_the_peer_never_replies(
         accepted.set()
         await receive()  # websocket.disconnect
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls, close_timeout=0) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=0
+    ) as connection:
         await accepted.wait()
 
         connection.shutdown()
@@ -1874,6 +1887,43 @@ async def test_shutdown_gives_up_when_the_peer_never_replies(
         # The zero-delay close timer fires on the next event-loop iteration.
         await asyncio.sleep(0)
         assert connection.transport_closed
+
+
+async def test_shutdown_without_graceful_timeout_closes_at_once(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that without `--timeout-graceful-shutdown`, shutdown sends the close frame and closes the transport."""
+    accepted = asyncio.Event()
+    disconnect_message: WebSocketDisconnectEvent | None = None
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        nonlocal disconnect_message
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        disconnect_message = await receive()  # type: ignore[assignment]
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        assert connection.transport_closed
+        await connection.app_finished()
+
+    assert disconnect_message == {"type": "websocket.disconnect", "code": 1012}
+
+
+async def test_shutdown_without_graceful_timeout_stops_waiting_for_the_close_reply(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that without `--timeout-graceful-shutdown`, shutdown stops waiting for the echo of an application close."""
+    async with MockWebSocketConnection(accept_then_close_app, ws_protocol_cls, http_protocol_cls) as connection:
+        await connection.app_finished()
+        assert connection.awaiting_close_reply
+
+        connection.shutdown()
+        assert connection.transport_closed
+        assert not connection.awaiting_close_reply
 
 
 async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
@@ -1890,7 +1940,9 @@ async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
         # Return without consuming the queued message, leaving reads paused.
         await shutdown_requested.wait()
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await accepted.wait()
 
         connection.send_text("x")
@@ -1971,7 +2023,9 @@ async def test_send_after_shutdown_raises_client_disconnected(
         except OSError:
             send_failed.set()
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await accepted.wait()
 
         connection.shutdown()
@@ -1999,7 +2053,9 @@ async def test_shutdown_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_p
         finally:
             app_finished.set()
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await accepted.wait()
 
         connection.pause_writing()
@@ -2033,7 +2089,9 @@ async def test_send_after_shutdown_does_not_wait_for_a_paused_transport(
         except OSError:
             send_failed.set()
 
-    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
         await accepted.wait()
 
         connection.shutdown()

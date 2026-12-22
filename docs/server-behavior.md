@@ -156,15 +156,15 @@ After the lame duck, Uvicorn stops listening and the graceful shutdown runs as u
 
 ### WebSocket connections
 
-Uvicorn sends a close frame with code `1012` (Service Restart) to every open WebSocket connection. It then keeps the connection open until the client answers with its own close frame, for up to 10 seconds.
+Uvicorn sends a close frame with code `1012` (Service Restart) to every open WebSocket connection.
 
-The wait never extends past `--timeout-graceful-shutdown`. When that timeout expires, Uvicorn stops waiting and continues the shutdown.
+When `--timeout-graceful-shutdown` is set, Uvicorn then keeps the connection open until the client answers with its own close frame. The wait lasts up to 10 seconds, and never longer than `--timeout-graceful-shutdown`. Closing the connection right after the close frame can make the client see an abnormal closure (code `1006`) in place of `1012`. The wait lets the client read the code and reconnect.
 
-The deprecated `websockets` implementation sends the close frame but does not wait for the client's close frame.
+Without `--timeout-graceful-shutdown`, Uvicorn closes the connection right after the close frame. So a client that does not read its socket cannot slow down the shutdown.
 
-Closing the connection right after the close frame can make the client see an abnormal closure (code `1006`) in place of `1012`. The wait lets the client read the code and reconnect.
+The deprecated `websockets` implementation uses its own close timeout for the wait.
 
-A connection that the application already closed is not sent a second close frame. Uvicorn only waits for the client's answer.
+A connection that the application already closed is not sent a second close frame. Uvicorn waits for the client's answer as described above.
 
 ---
 

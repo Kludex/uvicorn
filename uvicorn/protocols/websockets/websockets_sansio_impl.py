@@ -178,8 +178,12 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
     def shutdown(self) -> None:
         self.stop_keepalive()
         if self.close_timer is not None:
+            if self.config.timeout_graceful_shutdown is None:
+                self.close_timer.cancel()
+                self.close_timer = None
+                self.transport.close()
             return
-        if self.close_sent or not self.handshake_complete or self.initial_response is not None:
+        if not self.handshake_complete or self.initial_response is not None:
             self.send_500_response()
             self.transport.close()
             return
@@ -191,10 +195,15 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         output = self.conn.data_to_send()
         self.transport.write(b"".join(output))
         self.close_sent = True
+        if self.config.timeout_graceful_shutdown is None:
+            self.transport.close()
+            return
         if self.read_paused:
             self.read_paused = False
             self.transport.resume_reading()
-        self.close_timer = self.loop.call_later(self.close_timeout, self.transport.close)
+        self.close_timer = self.loop.call_later(
+            min(self.close_timeout, self.config.timeout_graceful_shutdown), self.transport.close
+        )
 
     def data_received(self, data: bytes) -> None:
         self.conn.receive_data(data)

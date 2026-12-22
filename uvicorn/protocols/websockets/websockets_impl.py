@@ -158,6 +158,8 @@ class WebSocketProtocol(WebSocketServerProtocol):
         self.ws_server.closing = True
         if self.handshake_completed_event.is_set():
             self.fail_connection(1012)
+            if self.config.timeout_graceful_shutdown is None:
+                self.transport.close()
         else:
             self.send_500_response()
             self.transport.close()

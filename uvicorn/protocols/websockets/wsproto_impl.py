@@ -213,8 +213,12 @@ class WSProtocol(asyncio.Protocol):
     def shutdown(self) -> None:
         self.stop_keepalive()
         if self.close_timer is not None:
+            if self.config.timeout_graceful_shutdown is None:
+                self.close_timer.cancel()
+                self.close_timer = None
+                self.transport.close()
             return
-        if self.close_sent or not self.handshake_complete or self.response_started:
+        if not self.handshake_complete or self.response_started:
             self.send_500_response()
             self.transport.close()
             return
@@ -225,10 +229,15 @@ class WSProtocol(asyncio.Protocol):
         output = self.conn.send(wsproto.events.CloseConnection(code=1012))
         self.transport.write(output)
         self.close_sent = True
+        if self.config.timeout_graceful_shutdown is None:
+            self.transport.close()
+            return
         if self.read_paused:
             self.read_paused = False
             self.transport.resume_reading()
-        self.close_timer = self.loop.call_later(self.close_timeout, self.transport.close)
+        self.close_timer = self.loop.call_later(
+            min(self.close_timeout, self.config.timeout_graceful_shutdown), self.transport.close
+        )
 
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
