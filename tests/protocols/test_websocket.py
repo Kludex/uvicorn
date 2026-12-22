@@ -752,6 +752,40 @@ async def test_shutdown_close_handshake_completes_while_the_server_has_unread_da
     assert client.close_rcvd.code == 1012
 
 
+async def test_shutdown_ends_a_connection_whose_peer_stopped_reading(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    """Test that a shutdown does not wait for a peer that stopped reading to take the buffered output.
+
+    `transport.close()` waits until the buffered output is written, so it would keep the connection
+    open, and the shutdown would wait for it without a deadline.
+    """
+    sent = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        # More than the socket buffers hold, so the rest stays in the transport's buffer.
+        await send({"type": "websocket.send", "bytes": b"x" * 16_000_000})
+        sent.set()
+        await receive()  # websocket.disconnect
+
+    loop = asyncio.get_running_loop()
+    client = ClientProtocol(parse_uri(f"ws://127.0.0.1:{unused_tcp_port}/"))
+    config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port)
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.setblocking(False)
+        async with asyncio.timeout(5):
+            async with run_server(config):
+                await loop.sock_connect(sock, ("127.0.0.1", unused_tcp_port))
+                client.send_request(client.connect())
+                await loop.sock_sendall(sock, b"".join(client.data_to_send()))
+                await sent.wait()
+                started = loop.time()
+        assert loop.time() - started < 2
+
+
 @pytest.mark.parametrize("subprotocol", ["proto1", "proto2"])
 async def test_subprotocols(
     ws_protocol_cls: WSProtocol,
@@ -1577,6 +1611,9 @@ class MockWriteTransport:
     def close(self) -> None:
         self.closed = True
         self.closed_event.set()
+
+    def abort(self) -> None:
+        self.close()
 
     def is_closing(self) -> bool:
         return self.closed

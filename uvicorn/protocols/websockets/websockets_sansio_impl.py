@@ -183,11 +183,12 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         if self.config.timeout_graceful_shutdown is not None:
             wait = min(wait, self.config.timeout_graceful_shutdown)
         deadline = self.loop.time() + wait
+        # Abort at the deadline: close() waits for buffered output that a peer which stopped reading never takes.
         if self.close_timer is not None:
             # The application already sent a close frame, so only bring its deadline forward.
             if self.close_timer.when() > deadline:
                 self.close_timer.cancel()
-                self.close_timer = self.loop.call_at(deadline, self.transport.close)
+                self.close_timer = self.loop.call_at(deadline, self.transport.abort)
             return
         if not self.handshake_complete or self.initial_response is not None:
             self.send_500_response()
@@ -204,7 +205,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         if self.read_paused:
             self.read_paused = False
             self.transport.resume_reading()
-        self.close_timer = self.loop.call_at(deadline, self.transport.close)
+        self.close_timer = self.loop.call_at(deadline, self.transport.abort)
 
     def data_received(self, data: bytes) -> None:
         self.conn.receive_data(data)
