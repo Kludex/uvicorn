@@ -1926,6 +1926,29 @@ async def test_shutdown_without_graceful_timeout_stops_waiting_for_the_close_rep
         assert not connection.awaiting_close_reply
 
 
+async def test_shutdown_after_the_peer_close_frame(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that a shutdown after the peer closed the WebSocket, before the transport reports the loss, does nothing."""
+    accepted = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await receive()  # websocket.disconnect
+
+    async with MockWebSocketConnection(
+        app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=30
+    ) as connection:
+        await accepted.wait()
+
+        connection.send_close()
+        assert connection.transport_closed
+        bytes_written = connection.bytes_written
+        connection.shutdown()
+        assert connection.bytes_written == bytes_written
+        await connection.app_finished()
+
+
 async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
     ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
 ):

@@ -212,6 +212,8 @@ class WSProtocol(asyncio.Protocol):
 
     def shutdown(self) -> None:
         self.stop_keepalive()
+        if self.transport.is_closing():
+            return
         if self.close_timer is not None:
             if self.config.timeout_graceful_shutdown is None:
                 self.close_timer.cancel()
