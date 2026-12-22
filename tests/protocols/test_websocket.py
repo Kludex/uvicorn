@@ -1988,22 +1988,25 @@ async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtoc
         assert not connection.awaiting_close_reply
 
 
-@pytest.mark.parametrize("timeout_graceful_shutdown", [None, 0])
+@pytest.mark.parametrize("timeout_graceful_shutdown, wait", [(None, 1.0), (0, 0.0)])
 async def test_shutdown_gives_up_when_the_peer_never_replies(
-    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, timeout_graceful_shutdown: int | None
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, timeout_graceful_shutdown: int | None, wait: float
 ):
     """Test that a peer that never echoes the shutdown close frame cannot keep the connection.
 
     The wait lasts 1 second, or `--timeout-graceful-shutdown` when that is shorter.
     """
     app = AcceptThenWaitApp()
+    loop = asyncio.get_running_loop()
     async with MockWebSocketConnection(
         app, ws_protocol_cls, http_protocol_cls, timeout_graceful_shutdown=timeout_graceful_shutdown
     ) as connection:
         await app.accepted.wait()
 
+        started = loop.time()
         connection.shutdown()
         await connection.wait_transport_closed()
+        assert loop.time() - started == pytest.approx(wait, abs=0.2)
 
 
 async def test_shutdown_after_the_peer_close_frame(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
