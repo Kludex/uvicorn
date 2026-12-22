@@ -396,3 +396,32 @@ async def test_force_exit_skips_the_rest_of_the_lame_duck(unused_tcp_port: int):
 
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+
+
+async def test_force_exit_does_not_wait_for_open_connections(unused_tcp_port: int):
+    """Test that a forced exit returns while a request is still in flight.
+
+    Since Python 3.12, `asyncio.Server.wait_closed()` waits for every open connection.
+    """
+    request_received = asyncio.Event()
+    release = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        request_received.set()
+        await release.wait()
+
+    server = Server(Config(app=app, lifespan="off", port=unused_tcp_port))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    _, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    writer.write(SIMPLE_GET_REQUEST)
+    await request_received.wait()
+
+    server.should_exit = server.force_exit = True
+    try:
+        await asyncio.wait_for(asyncio.shield(serving), timeout=2)
+    finally:
+        release.set()
+        writer.close()
+        await serving
