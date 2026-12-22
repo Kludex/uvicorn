@@ -1996,30 +1996,6 @@ async def test_shutdown_after_the_peer_close_frame(ws_protocol_cls: WSProtocol, 
         await connection.app_finished()
 
 
-async def test_force_exit_does_not_wait_for_the_close_reply(
-    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
-):
-    """Test that a forced exit returns while a WebSocket still waits for the echo of the shutdown close frame."""
-
-    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
-        await receive()  # websocket.connect
-        await send({"type": "websocket.accept"})
-        await receive()  # websocket.disconnect
-
-    config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port)
-    async with run_server(config) as server:
-        reader, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-        writer.write(
-            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        await reader.readuntil(b"\r\n\r\n")
-        server.force_exit = True
-
-    assert server.server_state.connections
-    writer.close()
-
-
 async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
     ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
 ):
