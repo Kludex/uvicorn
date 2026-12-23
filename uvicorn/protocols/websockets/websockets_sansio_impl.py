@@ -179,10 +179,7 @@ class WebSocketsSansIOProtocol(asyncio.Protocol):
         self.stop_keepalive()
         if self.transport.is_closing():
             return
-        wait = 1.0
-        if self.config.timeout_graceful_shutdown is not None:
-            wait = min(wait, self.config.timeout_graceful_shutdown)
-        deadline = self.loop.time() + wait
+        deadline = self.loop.time() + 1.0
         # Abort at the deadline: close() waits for buffered output that a peer which stopped reading never takes.
         if self.close_timer is not None:
             # The application already sent a close frame, so keep the earlier of its deadline and ours.
