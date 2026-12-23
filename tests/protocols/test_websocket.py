@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
 
@@ -11,7 +12,7 @@ from websockets import __version__ as websockets_version
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.client import ClientProtocol
 from websockets.extensions.permessage_deflate import ClientPerMessageDeflateFactory
-from websockets.frames import CloseCode, Frame, Opcode
+from websockets.frames import Close, CloseCode, Frame, Opcode
 from websockets.typing import Subprotocol
 from websockets.uri import parse_uri
 
@@ -691,6 +692,103 @@ async def test_send_close_on_server_shutdown(
     assert disconnect_message_before_shutdown == {}
     assert disconnect_message == {"type": "websocket.disconnect", "code": 1012}
     task.cancel()
+
+
+async def test_shutdown_close_handshake_completes_while_the_server_has_unread_data(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    """Test that a client which reads late still completes the closing handshake of a server shutdown.
+
+    A socket closed with unread data sends a TCP RST. The RST breaks the client's close reply,
+    and some kernels also discard the unread close frame, so the client sees an abnormal closure.
+    """
+    shutdown_started = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        await shutdown_started.wait()
+        while (await receive())["type"] != "websocket.disconnect":
+            pass
+
+    loop = asyncio.get_running_loop()
+    client = ClientProtocol(parse_uri(f"ws://127.0.0.1:{unused_tcp_port}/"))
+    sock = socket.socket()
+    sock.setblocking(False)
+
+    async def send_pending() -> None:
+        await loop.sock_sendall(sock, b"".join(client.data_to_send()))
+
+    async def close_handshake() -> None:
+        # Read only after the server's close, so its frames wait in the client's kernel buffer.
+        # A TCP RST from the server makes a read or the close reply raise an OSError here.
+        await asyncio.sleep(0.2)
+        while data := await loop.sock_recv(sock, 65536):
+            client.receive_data(data)
+            await send_pending()
+
+    config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port)
+    async with run_server(config):
+        await loop.sock_connect(sock, ("127.0.0.1", unused_tcp_port))
+        client.send_request(client.connect())
+        await send_pending()
+        client.receive_data(await loop.sock_recv(sock, 65536))
+
+        # The application does not consume the first message, so the server pauses reading.
+        client.send_text(b"first")
+        await send_pending()
+        await asyncio.sleep(0.1)
+        # The second message stays unread in the server's kernel buffer.
+        client.send_text(b"second")
+        await send_pending()
+        await asyncio.sleep(0.1)
+
+        reading = asyncio.create_task(close_handshake())
+        shutdown_started.set()
+
+    await reading
+    sock.close()
+    assert client.close_rcvd is not None
+    assert client.close_rcvd.code == 1012
+
+
+@pytest.mark.parametrize("peer_sends_close", [False, True])
+async def test_shutdown_ends_a_connection_whose_peer_stopped_reading(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int, peer_sends_close: bool
+):
+    """Test that a shutdown does not wait for a peer that stopped reading to take the buffered output.
+
+    `transport.close()` waits until the buffered output is written, so it would keep the connection
+    open, and the shutdown would wait for it without a deadline. A close frame from the peer does
+    not mean that it read the output.
+    """
+    sent = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        # More than the socket buffers hold, so the rest stays in the transport's buffer.
+        await send({"type": "websocket.send", "bytes": b"x" * 16_000_000})
+        sent.set()
+        await receive()  # websocket.disconnect
+        if peer_sends_close:
+            # A masked close frame with code 1000.
+            await loop.sock_sendall(sock, b"\x88\x82\x00\x00\x00\x00\x03\xe8")
+
+    loop = asyncio.get_running_loop()
+    client = ClientProtocol(parse_uri(f"ws://127.0.0.1:{unused_tcp_port}/"))
+    config = Config(app=app, ws=ws_protocol_cls, http=http_protocol_cls, lifespan="off", port=unused_tcp_port)
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.setblocking(False)
+        async with asyncio.timeout(5):
+            async with run_server(config):
+                await loop.sock_connect(sock, ("127.0.0.1", unused_tcp_port))
+                client.send_request(client.connect())
+                await loop.sock_sendall(sock, b"".join(client.data_to_send()))
+                await sent.wait()
+                started = loop.time()
+        assert loop.time() - started < 2
 
 
 @pytest.mark.parametrize("subprotocol", ["proto1", "proto2"])
@@ -1506,6 +1604,7 @@ class MockWriteTransport:
     def __init__(self) -> None:
         self.buffer = b""
         self.closed = False
+        self.closed_event = asyncio.Event()
         self.reading_paused = False
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
@@ -1516,6 +1615,10 @@ class MockWriteTransport:
 
     def close(self) -> None:
         self.closed = True
+        self.closed_event.set()
+
+    def abort(self) -> None:
+        self.close()
 
     def is_closing(self) -> bool:
         return self.closed
@@ -1630,6 +1733,18 @@ class MockWebSocketConnection:
     def awaiting_close_reply(self) -> bool:
         return self._protocol.close_timer is not None
 
+    def receive_close_codes(self) -> list[int]:
+        """Read the server frames, returning the codes of the close frames they carried."""
+        events = self._read_server_output()
+        return [
+            Close.parse(event.data).code
+            for event in events
+            if isinstance(event, Frame) and event.opcode == Opcode.CLOSE
+        ]
+
+    async def wait_transport_closed(self) -> None:
+        await asyncio.wait_for(self._transport.closed_event.wait(), timeout=2)
+
     # Internals.
 
     def _stage(self, flush: bool) -> None:
@@ -1655,6 +1770,20 @@ async def accept_then_close_app(scope: Scope, receive: ASGIReceiveCallable, send
     await receive()  # websocket.connect
     await send({"type": "websocket.accept"})
     await send({"type": "websocket.close", "code": 1000})
+
+
+class AcceptThenWaitApp:
+    """Accept the connection, then wait for the disconnect."""
+
+    def __init__(self) -> None:
+        self.accepted = asyncio.Event()
+        self.disconnect: ASGIReceiveEvent | None = None
+
+    async def __call__(self, scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        self.accepted.set()
+        self.disconnect = await receive()
 
 
 async def test_send_respects_write_backpressure(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
@@ -1704,7 +1833,6 @@ async def test_close_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtocol,
 
         connection.reply_to_server_close()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
 
 
 async def test_close_resumes_reads_paused_on_an_unconsumed_message(
@@ -1764,7 +1892,6 @@ async def test_data_frame_and_peer_close_frame_in_one_read(
         connection.reply_to_server_close(flush=False)
         connection.flush()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
 
 
 async def test_ping_while_closing(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
@@ -1808,14 +1935,111 @@ async def test_connection_lost_cancels_the_pending_close_timer(
 
 
 async def test_shutdown_while_the_close_reply_is_pending(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
-    """Test that server shutdown does not send a second close frame during the handshake."""
-    async with MockWebSocketConnection(accept_then_close_app, ws_protocol_cls, http_protocol_cls) as connection:
+    """Test that shutdown keeps an earlier application close deadline, without sending a second close frame."""
+    async with MockWebSocketConnection(
+        accept_then_close_app, ws_protocol_cls, http_protocol_cls, close_timeout=0.5
+    ) as connection:
         await connection.app_finished()
-        assert not connection.transport_closed
 
         connection.shutdown()
+        assert connection.receive_close_codes() == [1000]
+        assert not connection.transport_closed
+
+        connection.reply_to_server_close()
         assert connection.transport_closed
-        assert not connection.awaiting_close_reply
+
+
+async def test_shutdown_brings_a_pending_close_deadline_forward(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that shutdown cuts the wait for the echo of an application close to the shutdown deadline."""
+    loop = asyncio.get_running_loop()
+    async with MockWebSocketConnection(accept_then_close_app, ws_protocol_cls, http_protocol_cls) as connection:
+        await connection.app_finished()
+        assert connection.awaiting_close_reply
+
+        started = loop.time()
+        connection.shutdown()
+        await connection.wait_transport_closed()
+        assert loop.time() - started == pytest.approx(1.0, abs=0.2)
+
+
+async def test_shutdown_waits_for_the_peer_close_frame(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that the close frame of a server shutdown leaves the transport open until the peer echoes it.
+
+    Closing it right away makes the peer's reply (RFC 6455 5.5.1) land on a closed socket,
+    which the kernel answers with a TCP RST that can reach the peer in place of the close frame.
+    """
+    app = AcceptThenWaitApp()
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await app.accepted.wait()
+
+        connection.shutdown()
+        await connection.app_finished()
+        assert app.disconnect == {"type": "websocket.disconnect", "code": 1012}
+        assert connection.receive_close_codes() == [1012]
+        assert not connection.transport_closed
+
+        connection.reply_to_server_close()
+        assert connection.transport_closed
+
+
+async def test_shutdown_gives_up_when_the_peer_never_replies(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that a peer that never echoes the shutdown close frame keeps the connection for 1 second at most."""
+    app = AcceptThenWaitApp()
+    loop = asyncio.get_running_loop()
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await app.accepted.wait()
+
+        started = loop.time()
+        connection.shutdown()
+        await connection.wait_transport_closed()
+        assert loop.time() - started == pytest.approx(1.0, abs=0.2)
+
+
+async def test_shutdown_after_the_peer_close_frame(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that a shutdown after the peer closed the WebSocket, before the transport reports the loss, does nothing."""
+    app = AcceptThenWaitApp()
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await app.accepted.wait()
+
+        connection.send_close()
+        assert connection.transport_closed
+        connection.shutdown()
+        assert connection.receive_close_codes() == [1000]
+        await connection.app_finished()
+
+
+async def test_shutdown_resumes_reads_paused_on_an_unconsumed_message(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """Test that shutdown resumes paused reads, so the peer close frame can be received."""
+    accepted = asyncio.Event()
+    shutdown_requested = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        # Return without consuming the queued message, leaving reads paused.
+        await shutdown_requested.wait()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.send_text("x")
+        assert connection.reading_paused
+
+        connection.shutdown()
+        shutdown_requested.set()
+        await connection.app_finished()
+        assert not connection.reading_paused
+        assert not connection.transport_closed
+
+        connection.reply_to_server_close()
+        assert connection.transport_closed
 
 
 async def test_shutdown_during_denial_response(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
@@ -1863,6 +2087,73 @@ async def test_send_after_peer_close_raises_client_disconnected(
         # The peer closes the WebSocket before the transport invokes connection_lost().
         connection.send_close()
         await asyncio.wait_for(send_failed.wait(), timeout=1)
+
+
+@pytest.mark.parametrize("pause_writing", [False, True])
+async def test_send_after_shutdown_raises_client_disconnected(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, pause_writing: bool
+):
+    """Test that a send after the shutdown close frame fails at once, while the peer reply is pending.
+
+    It also fails at once when writing the close frame pauses the transport.
+    """
+    accepted = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await receive()  # websocket.disconnect
+        try:
+            await send({"type": "websocket.send", "text": "x"})
+        except OSError:
+            send_failed.set()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.shutdown()
+        if pause_writing:
+            connection.pause_writing()
+        await asyncio.wait_for(connection.app_finished(), timeout=1)
+        assert send_failed.is_set()
+        assert connection.awaiting_close_reply
+
+
+async def test_shutdown_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):
+    """Test that shutdown releases a send blocked on backpressure, while the peer reply is pending."""
+    accepted = asyncio.Event()
+    send_requested = asyncio.Event()
+    app_finished = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        accepted.set()
+        await send_requested.wait()
+        try:
+            await send({"type": "websocket.send", "text": "x"})
+        except OSError:
+            send_failed.set()
+        finally:
+            app_finished.set()
+
+    async with MockWebSocketConnection(app, ws_protocol_cls, http_protocol_cls) as connection:
+        await accepted.wait()
+
+        connection.pause_writing()
+        send_requested.set()
+        # Yield repeatedly so the app task reaches the blocking wait inside send().
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not app_finished.is_set()
+
+        connection.shutdown()
+        await asyncio.wait_for(app_finished.wait(), timeout=1)
+        assert send_failed.is_set()
+        assert connection.awaiting_close_reply
 
 
 async def test_connection_lost_unblocks_paused_send(ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol):

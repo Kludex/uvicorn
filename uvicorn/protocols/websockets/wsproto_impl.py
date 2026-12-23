@@ -195,7 +195,9 @@ class WSProtocol(asyncio.Protocol):
         """
         Called by the transport when the write buffer exceeds the high water mark.
         """
-        self.writable.clear()  # pragma: full coverage
+        # Once disconnected, `writable` stays set, so a send() raises at once and does not wait for a drain.
+        if not self.disconnected:
+            self.writable.clear()  # pragma: full coverage
 
     def resume_writing(self) -> None:
         """
@@ -210,19 +212,31 @@ class WSProtocol(asyncio.Protocol):
 
     def shutdown(self) -> None:
         self.stop_keepalive()
-        if self.close_sent:
-            if self.close_timer is not None:
-                self.close_timer.cancel()
-                self.close_timer = None
+        if self.transport.is_closing():
+            return
+        deadline = self.loop.time() + 1.0
+        # Abort at the deadline: close() waits for buffered output that a peer which stopped reading never takes.
+        if self.close_timer is not None:
+            # The application already sent a close frame, so keep the earlier of its deadline and ours.
+            deadline = min(deadline, self.close_timer.when())
+            self.close_timer.cancel()
+            self.close_timer = self.loop.call_at(deadline, self.transport.abort)
+            return
+        if not self.handshake_complete or self.response_started:
+            self.send_500_response()
             self.transport.close()
             return
-        if self.handshake_complete and not self.response_started:
-            self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
-            output = self.conn.send(wsproto.events.CloseConnection(code=1012))
-            self.transport.write(output)
-        else:
-            self.send_500_response()
-        self.transport.close()
+        self.queue.put_nowait({"type": "websocket.disconnect", "code": 1012})
+        self.disconnected = True
+        # Unblock any send() awaiting writable, so it fails now and not when the peer replies.
+        self.writable.set()
+        output = self.conn.send(wsproto.events.CloseConnection(code=1012))
+        self.transport.write(output)
+        self.close_sent = True
+        if self.read_paused:
+            self.read_paused = False
+            self.transport.resume_reading()
+        self.close_timer = self.loop.call_at(deadline, self.transport.abort)
 
     def on_task_complete(self, task: asyncio.Task[None]) -> None:
         self.tasks.discard(task)
@@ -279,8 +293,7 @@ class WSProtocol(asyncio.Protocol):
         if self.close_sent:
             # The peer echoed our close frame: the closing handshake is complete.
             if self.close_timer is not None:
-                self.close_timer.cancel()
-                self.close_timer = None
+                # Keep the timer: close() waits for buffered output that the peer may never read.
                 self.transport.close()
             return
         if self.conn.state == ConnectionState.REMOTE_CLOSING:

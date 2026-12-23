@@ -147,12 +147,22 @@ During the lame duck, Uvicorn keeps accepting connections and serving requests, 
 
 * On HTTP/1.1, the next response on each connection carries `Connection: close`, and the connection closes once it is sent. A response that already started when the lame duck began completes as usual, and the response after it closes the connection. A connection opened during the lame duck serves one request.
 * On HTTP/2, Uvicorn sends `GOAWAY` to each connection when its next request arrives. A connection that was already open when the lame duck began also gets it at a random time in the first half of the period if no request arrives first, so clients do not all reconnect together. Uvicorn still serves the streams the client opened before reading it.
-* A WebSocket stays open until the graceful shutdown closes it.
+* A WebSocket stays open until the graceful shutdown closes it, as described in [WebSocket connections](#websocket-connections).
 
 After the lame duck, Uvicorn stops listening and the graceful shutdown runs as usual, bounded by `--timeout-graceful-shutdown`. A second `Ctrl+C` ends the lame duck at once.
 
 !!! tip "Fail the readiness probe during the lame duck"
     Uvicorn does not know which endpoint your load balancer probes. Make it return an error once shutdown starts, so the load balancer stops sending new connections while Uvicorn still serves the ones it has.
+
+### WebSocket connections
+
+Uvicorn sends a close frame with code `1012` (Service Restart) to every open WebSocket connection. It then waits up to 1 second for the client to answer with its own close frame, and closes the connection.
+
+Closing the connection right after the close frame can make the client see an abnormal closure (code `1006`) in place of `1012`. The wait lets the client read the code and reconnect. A client that reads its socket answers at once, so the wait only applies to a client that does not answer.
+
+A connection that the application already closed is not sent a second close frame. Uvicorn waits for the client's answer within the same limit.
+
+The deprecated `websockets` implementation does not wait. It closes the connection right after the close frame.
 
 ---
 

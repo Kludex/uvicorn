@@ -14,7 +14,7 @@ exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
 certifi = "2026-10-20T23:59:59Z"
-httptools = "2026-05-27T00:00:00Z"
+httptools = "2026-05-26T22:00:00Z"
 zttp = "2026-09-19T23:59:59Z"
 
 [manifest]
